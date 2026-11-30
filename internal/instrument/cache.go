@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"envoytrade/internal/domain"
+
+	"github.com/shopspring/decimal"
 )
 
 // Store defines what the cache needs from the persistence layer.
@@ -19,9 +21,14 @@ type Store interface {
 	InstrumentSecurityID(ctx context.Context, exchange, tradingsymbol string) (string, string, int, error)
 }
 
+type tickSizeStore interface {
+	InstrumentTickSize(ctx context.Context, exchange, tradingsymbol string) (decimal.Decimal, error)
+}
+
 // Info holds the cached metadata for a single instrument.
 type Info struct {
 	LotSize         int
+	TickSize        decimal.Decimal
 	SecurityID      string
 	ExchangeSegment string
 	Tradingsymbol   string
@@ -90,6 +97,7 @@ func (c *Cache) AutoLoadActiveFO(ctx context.Context) error {
 		key := strings.ToUpper(strings.TrimSpace(inst.Exchange)) + ":" + strings.ToUpper(strings.TrimSpace(inst.Tradingsymbol))
 		info := Info{
 			LotSize:         inst.LotSize,
+			TickSize:        inst.TickSize,
 			SecurityID:      inst.SecurityID,
 			ExchangeSegment: inst.ExchangeSegment,
 			Tradingsymbol:   inst.Tradingsymbol,
@@ -107,15 +115,23 @@ func (c *Cache) AutoLoadActiveFO(ctx context.Context) error {
 			brokerTag := strings.ToLower(strings.TrimSpace(inst.Broker))
 			for _, k := range contract.LookupKeys() {
 				bKey := k + ":" + brokerTag
-				if _, exists := c.canonicalMap[bKey]; !exists {
+				if existing, exists := c.canonicalMap[bKey]; !exists {
 					c.canonicalMap[bKey] = info
+				} else if existing.TickSize.Sign() <= 0 && info.TickSize.Sign() > 0 {
+					existing.TickSize = info.TickSize
+					c.canonicalMap[bKey] = existing
 				}
 			}
 		}
 
 		// Preserve nearest expiry: since ActiveFOInstrumentsForCache orders by expiry ASC,
-		// do not overwrite if key already exists.
-		if _, exists := c.entries[key]; exists {
+		// do not overwrite if key already exists, except to upgrade TickSize from an
+		// authoritative (>0 / kite) row when the earlier broker row had TickSize == 0.
+		if existing, exists := c.entries[key]; exists {
+			if info.TickSize.Sign() > 0 && (existing.TickSize.Sign() <= 0 || strings.EqualFold(info.Broker, "kite")) {
+				existing.TickSize = info.TickSize
+				c.entries[key] = existing
+			}
 			continue
 		}
 
@@ -150,6 +166,27 @@ func (c *Cache) ResolveLotSize(ctx context.Context, exchange, tradingsymbol stri
 			info, ok = c.entries["BSE:"+sym]
 		} else if ex == "BSE" {
 			info, ok = c.entries["BFO:"+sym]
+		} else if ex == "NCO" || ex == "NSE_COMM" {
+			info, ok = c.entries["MCX:"+sym]
+		} else if ex == "MCX" {
+			info, ok = c.entries["NCO:"+sym]
+		}
+	}
+	if !ok {
+		if contract, err := ParseCanonicalContract(ex, sym); err == nil {
+			c.enrichContractDay(&contract)
+			for _, k := range contract.LookupKeys() {
+				for _, b := range []string{"dhan", "kite", "kotak"} {
+					if anyInfo, exists := c.canonicalMap[k+":"+b]; exists && anyInfo.LotSize > 0 {
+						info = anyInfo
+						ok = true
+						break
+					}
+				}
+				if ok {
+					break
+				}
+			}
 		}
 	}
 	c.mu.RUnlock()
@@ -180,11 +217,117 @@ func (c *Cache) ResolveLotSize(ctx context.Context, exchange, tradingsymbol stri
 	// 3. Cache the resolved lot size
 	c.mu.Lock()
 	if len(c.entries) < c.capacity {
-		c.entries[key] = Info{LotSize: lotSize}
+		existing := c.entries[key]
+		existing.LotSize = lotSize
+		c.entries[key] = existing
 	}
 	c.mu.Unlock()
 
 	return lotSize, nil
+}
+
+// ResolveTickSize resolves the authoritative tick size (> 0) for an (exchange, symbol).
+// Hits return immediately via RLock; misses fall back to the store and cache the result.
+func (c *Cache) ResolveTickSize(ctx context.Context, exchange, tradingsymbol string) (decimal.Decimal, error) {
+	ex := strings.ToUpper(strings.TrimSpace(exchange))
+	sym := strings.ToUpper(strings.TrimSpace(tradingsymbol))
+	if ex == "" || sym == "" {
+		return decimal.Zero, fmt.Errorf("%w: empty exchange or symbol", domain.ErrNotFound)
+	}
+	key := ex + ":" + sym
+
+	c.mu.RLock()
+	info, ok := c.lookupAliasLocked(ex, sym, key)
+	if (!ok || info.TickSize.Sign() == 0) {
+		if contract, err := ParseCanonicalContract(ex, sym); err == nil {
+			c.enrichContractDay(&contract)
+			for _, k := range contract.LookupKeys() {
+				for _, b := range []string{"kite", "kotak", "dhan"} {
+					if anyInfo, exists := c.canonicalMap[k+":"+b]; exists && anyInfo.TickSize.Sign() > 0 {
+						info = anyInfo
+						ok = true
+						break
+					}
+				}
+				if ok && info.TickSize.Sign() > 0 {
+					break
+				}
+			}
+		}
+	}
+	c.mu.RUnlock()
+
+	if ok {
+		if info.TickSize.Sign() < 0 {
+			return decimal.Zero, domain.ErrNotFound
+		}
+		if info.TickSize.Sign() > 0 {
+			return info.TickSize, nil
+		}
+	}
+
+	tsStore, hasTickStore := c.store.(tickSizeStore)
+	if !hasTickStore || c.store == nil {
+		return decimal.Zero, domain.ErrNotFound
+	}
+
+	tickSize, err := tsStore.InstrumentTickSize(ctx, ex, sym)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			c.mu.Lock()
+			if len(c.entries) < c.capacity {
+				existing := c.entries[key]
+				existing.TickSize = decimal.NewFromInt(-1)
+				c.entries[key] = existing
+			}
+			c.mu.Unlock()
+			return decimal.Zero, domain.ErrNotFound
+		}
+		return decimal.Zero, err
+	}
+
+	c.mu.Lock()
+	if len(c.entries) < c.capacity {
+		existing := c.entries[key]
+		existing.TickSize = tickSize
+		c.entries[key] = existing
+	}
+	c.mu.Unlock()
+
+	return tickSize, nil
+}
+
+func (c *Cache) lookupAliasLocked(ex, sym, key string) (Info, bool) {
+	if info, ok := c.entries[key]; ok {
+		return info, true
+	}
+	switch ex {
+	case "NFO":
+		if info, ok := c.entries["NSE:"+sym]; ok {
+			return info, true
+		}
+	case "NSE":
+		if info, ok := c.entries["NFO:"+sym]; ok {
+			return info, true
+		}
+	case "BFO":
+		if info, ok := c.entries["BSE:"+sym]; ok {
+			return info, true
+		}
+	case "BSE":
+		if info, ok := c.entries["BFO:"+sym]; ok {
+			return info, true
+		}
+	case "NCO", "NSE_COMM":
+		if info, ok := c.entries["MCX:"+sym]; ok {
+			return info, true
+		}
+	case "MCX":
+		if info, ok := c.entries["NCO:"+sym]; ok {
+			return info, true
+		}
+	}
+	return Info{}, false
 }
 
 func isUsableForBroker(tb string, info Info) bool {
@@ -209,7 +352,7 @@ func defaultSegmentForBroker(tb, exchange string) string {
 	switch tb {
 	case "kotak", "kotakneo":
 		switch ex {
-		case "MCX", "MCX_FO", "MCX_COMM":
+		case "MCX", "MCX_FO", "MCX_COMM", "NCO", "NSE_COMM":
 			return "mcx_fo"
 		case "NFO", "NSE_FO", "NSE_FNO":
 			return "nse_fo"
@@ -222,7 +365,7 @@ func defaultSegmentForBroker(tb, exchange string) string {
 		}
 	case "kite", "zerodha":
 		switch ex {
-		case "MCX", "MCX_FO", "MCX_COMM":
+		case "MCX", "MCX_FO", "MCX_COMM", "NCO", "NSE_COMM":
 			return "MCX"
 		case "NFO", "NSE_FO", "NSE_FNO":
 			return "NFO"
@@ -235,7 +378,7 @@ func defaultSegmentForBroker(tb, exchange string) string {
 		}
 	case "dhan":
 		switch ex {
-		case "MCX", "MCX_FO", "MCX_COMM":
+		case "MCX", "MCX_FO", "MCX_COMM", "NCO", "NSE_COMM":
 			return "MCX_COMM"
 		case "NFO", "NSE_FO", "NSE_FNO":
 			return "NSE_FNO"

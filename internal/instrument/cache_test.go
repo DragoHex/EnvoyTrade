@@ -8,18 +8,22 @@ import (
 	"time"
 
 	"envoytrade/internal/domain"
+
+	"github.com/shopspring/decimal"
 )
 
 type mockStore struct {
 	mu           sync.Mutex
 	activeFO     []domain.Instrument
 	lotSizes     map[string]int
+	tickSizes    map[string]decimal.Decimal
 	secIDs       map[string]struct {
 		secID string
 		exSeg string
 		lot   int
 	}
 	lookupCalls  int
+	tickCalls    int
 	secIDCalls   int
 	activeErrors error
 }
@@ -42,6 +46,17 @@ func (m *mockStore) InstrumentLotSize(ctx context.Context, exchange, tradingsymb
 		return lot, nil
 	}
 	return 0, domain.ErrNotFound
+}
+
+func (m *mockStore) InstrumentTickSize(ctx context.Context, exchange, tradingsymbol string) (decimal.Decimal, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tickCalls++
+	key := strings.ToUpper(exchange) + ":" + strings.ToUpper(tradingsymbol)
+	if tick, ok := m.tickSizes[key]; ok && tick.Sign() > 0 {
+		return tick, nil
+	}
+	return decimal.Zero, domain.ErrNotFound
 }
 
 func (m *mockStore) InstrumentSecurityID(ctx context.Context, exchange, tradingsymbol string) (string, string, int, error) {
@@ -671,6 +686,130 @@ func TestCache_KiteMasterToKotak_DayEnrichmentFromCache(t *testing.T) {
 		t.Errorf("lot = %d, want 100", lot)
 	}
 }
+
+func TestCache_KiteNCOToKotak_DayEnrichmentFromCache(t *testing.T) {
+	instruments := []domain.Instrument{
+		{Broker: "dhan", Exchange: "MCX", Tradingsymbol: "CRUDEOIL-17Nov2026-7500-PE", SecurityID: "459199", ExchangeSegment: "MCX_COMM", LotSize: 100},
+	}
+	store := &mockStore{activeFO: instruments}
+	cache := NewCache(1000, store, nil)
+	if err := cache.AutoLoadActiveFO(context.Background()); err != nil {
+		t.Fatalf("AutoLoadActiveFO: %v", err)
+	}
+
+	// Kite master sends dayless NCO CRUDEOIL26NOV7500PE -> Kotak Neo follower needs mcx_fo CRUDEOIL17NOV267500PE
+	seg, _, lot, sym, err := cache.ResolveForBroker("kotak", "NCO", "CRUDEOIL26NOV7500PE")
+	if err != nil {
+		t.Fatalf("ResolveForBroker('kotak') for NCO failed: %v", err)
+	}
+	if sym != "CRUDEOIL17NOV267500PE" {
+		t.Errorf("sym = %q, want CRUDEOIL17NOV267500PE (enriched with day 17)", sym)
+	}
+	if seg != "mcx_fo" {
+		t.Errorf("seg = %q, want mcx_fo", seg)
+	}
+	if lot != 100 {
+		t.Errorf("lot = %d, want 100", lot)
+	}
+}
+
+func TestCache_ResolveLotSize_NCO_MCX_Alias(t *testing.T) {
+	instruments := []domain.Instrument{
+		{Broker: "kotak", Exchange: "MCX", Tradingsymbol: "CRUDEOIL17NOV267500PE", SecurityID: "998877", ExchangeSegment: "mcx_fo", LotSize: 100},
+	}
+	store := &mockStore{activeFO: instruments}
+	cache := NewCache(1000, store, nil)
+	if err := cache.AutoLoadActiveFO(context.Background()); err != nil {
+		t.Fatalf("AutoLoadActiveFO: %v", err)
+	}
+
+	// Query ResolveLotSize with NCO
+	lot, err := cache.ResolveLotSize(context.Background(), "NCO", "CRUDEOIL17NOV267500PE")
+	if err != nil {
+		t.Fatalf("ResolveLotSize NCO alias failed: %v", err)
+	}
+	if lot != 100 {
+		t.Errorf("lot = %d, want 100", lot)
+	}
+}
+
+func TestCache_ResolveTickSize(t *testing.T) {
+	t.Run("prefers kite non-zero tick size over dhan zero during AutoLoadActiveFO", func(t *testing.T) {
+		store := &mockStore{
+			activeFO: []domain.Instrument{
+				{Broker: "dhan", Exchange: "MCX", Tradingsymbol: "GOLD26DECFUT", LotSize: 1, TickSize: decimal.Zero},
+				{Broker: "kite", Exchange: "MCX", Tradingsymbol: "GOLD26DECFUT", LotSize: 1, TickSize: decimal.NewFromFloat(0.50)},
+				{Broker: "kite", Exchange: "BFO", Tradingsymbol: "SENSEX26N1282100PE", LotSize: 20, TickSize: decimal.NewFromFloat(0.05)},
+			},
+		}
+		cache := NewCache(1000, store, nil)
+		if err := cache.AutoLoadActiveFO(context.Background()); err != nil {
+			t.Fatalf("AutoLoadActiveFO: %v", err)
+		}
+
+		got, err := cache.ResolveTickSize(context.Background(), "MCX", "GOLD26DECFUT")
+		if err != nil {
+			t.Fatalf("ResolveTickSize(MCX): %v", err)
+		}
+		if !got.Equal(decimal.NewFromFloat(0.50)) {
+			t.Errorf("got = %s, want 0.50", got.String())
+		}
+
+		// Alias BSE -> BFO
+		gotBFO, err := cache.ResolveTickSize(context.Background(), "BSE", "SENSEX26N1282100PE")
+		if err != nil {
+			t.Fatalf("ResolveTickSize(BSE alias): %v", err)
+		}
+		if !gotBFO.Equal(decimal.NewFromFloat(0.05)) {
+			t.Errorf("gotBFO = %s, want 0.05", gotBFO.String())
+		}
+		if store.tickCalls != 0 {
+			t.Errorf("expected 0 store calls on cache hit, got %d", store.tickCalls)
+		}
+	})
+
+	t.Run("store fallback caches hit and negative-caches miss", func(t *testing.T) {
+		store := &mockStore{
+			tickSizes: map[string]decimal.Decimal{
+				"NFO:NIFTY26DECFUT": decimal.NewFromFloat(0.05),
+			},
+		}
+		cache := NewCache(1000, store, nil)
+
+		got, err := cache.ResolveTickSize(context.Background(), "NFO", "NIFTY26DECFUT")
+		if err != nil || !got.Equal(decimal.NewFromFloat(0.05)) {
+			t.Fatalf("first call = (%s, %v), want (0.05, nil)", got.String(), err)
+		}
+		got2, err := cache.ResolveTickSize(context.Background(), "NFO", "NIFTY26DECFUT")
+		if err != nil || !got2.Equal(decimal.NewFromFloat(0.05)) {
+			t.Fatalf("second call = (%s, %v), want (0.05, nil)", got2.String(), err)
+		}
+		if store.tickCalls != 1 {
+			t.Errorf("expected 1 store call (second cached), got %d", store.tickCalls)
+		}
+
+		if _, err := cache.ResolveTickSize(context.Background(), "NFO", "UNKNOWN"); err != domain.ErrNotFound {
+			t.Errorf("missing err = %v, want ErrNotFound", err)
+		}
+		if _, err := cache.ResolveTickSize(context.Background(), "NFO", "UNKNOWN"); err != domain.ErrNotFound {
+			t.Errorf("second missing err = %v, want ErrNotFound", err)
+		}
+		if store.tickCalls != 2 {
+			t.Errorf("expected 2 store calls (miss negative-cached), got %d", store.tickCalls)
+		}
+	})
+
+	t.Run("empty input and nil store return ErrNotFound", func(t *testing.T) {
+		cache := NewCache(100, nil, nil)
+		if _, err := cache.ResolveTickSize(context.Background(), "", "SYM"); err == nil {
+			t.Error("expected error for empty exchange")
+		}
+		if _, err := cache.ResolveTickSize(context.Background(), "MCX", "CRUDEOILM17NOV268050CE"); err != domain.ErrNotFound {
+			t.Errorf("nil store err = %v, want ErrNotFound", err)
+		}
+	})
+}
+
 
 
 
