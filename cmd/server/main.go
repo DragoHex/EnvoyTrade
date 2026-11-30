@@ -533,6 +533,7 @@ func run(logger *slog.Logger) error {
 
 	eng := engine.New(store, workerPool)
 	eng.SetLotSizeResolver(instrumentCache)
+	eng.SetTickSizeResolver(instrumentCache)
 	eng.SetFollowerRegistrar(followerRegistrar)
 	eng.Logger = logger.With("component", "engine")
 	execFeed := telemetry.NewExecutionFeed(25)

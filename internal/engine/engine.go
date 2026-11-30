@@ -64,6 +64,15 @@ type LotSizeResolver interface {
 	ResolveLotSize(ctx context.Context, exchange, tradingsymbol string) (int, error)
 }
 
+// TickSizeResolver resolves the authoritative tick size (> 0) for a given exchange and symbol.
+type TickSizeResolver interface {
+	ResolveTickSize(ctx context.Context, exchange, tradingsymbol string) (decimal.Decimal, error)
+}
+
+type tickSizeStore interface {
+	InstrumentTickSize(ctx context.Context, exchange, tradingsymbol string) (decimal.Decimal, error)
+}
+
 // Engine fans a master fill out to every enabled follower.
 type Engine struct {
 	store             Store
@@ -71,8 +80,10 @@ type Engine struct {
 	Logger            *slog.Logger
 	ExecutionRecorder ExecutionRecorder
 	lotSizeResolver   LotSizeResolver
+	tickSizeResolver  TickSizeResolver
 	followerRegistrar FollowerRegistrar
 	lotSizeCache      sync.Map
+	tickSizeCache     sync.Map
 	healingFollowers  sync.Map
 	killSwitch        atomic.Bool
 	killSwitchStatus  atomic.Pointer[domain.KillSwitchStatus]
@@ -86,6 +97,11 @@ func New(store Store, dispatcher Dispatcher) *Engine {
 // SetLotSizeResolver configures an external lot size resolver (e.g. instrument.Cache).
 func (e *Engine) SetLotSizeResolver(resolver LotSizeResolver) {
 	e.lotSizeResolver = resolver
+}
+
+// SetTickSizeResolver configures an external tick size resolver (e.g. instrument.Cache).
+func (e *Engine) SetTickSizeResolver(resolver TickSizeResolver) {
+	e.tickSizeResolver = resolver
 }
 
 // SetFollowerRegistrar configures an optional non-blocking background registrar
@@ -126,18 +142,58 @@ func (e *Engine) SetKillSwitch(engaged bool, reason string, engagedBy string) {
 	e.killSwitchStatus.Store(st)
 }
 
-// ClearLotSizeCache clears the in-memory instrument lot size cache.
+// ClearLotSizeCache clears the in-memory instrument lot size and tick size caches.
 func (e *Engine) ClearLotSizeCache() {
 	e.lotSizeCache.Range(func(key, _ any) bool {
 		e.lotSizeCache.Delete(key)
 		return true
 	})
+	e.tickSizeCache.Range(func(key, _ any) bool {
+		e.tickSizeCache.Delete(key)
+		return true
+	})
 	e.log().Info("engine: lot size cache cleared")
+}
+
+func (e *Engine) resolveTickSize(ctx context.Context, exchange, symbol string) (decimal.Decimal, error) {
+	if e.tickSizeResolver != nil {
+		return e.tickSizeResolver.ResolveTickSize(ctx, exchange, symbol)
+	}
+
+	key := exchange + ":" + symbol
+	if val, ok := e.tickSizeCache.Load(key); ok {
+		tick := val.(decimal.Decimal)
+		if tick.Sign() <= 0 {
+			return decimal.Zero, domain.ErrNotFound
+		}
+		return tick, nil
+	}
+
+	tsStore, ok := e.store.(tickSizeStore)
+	if !ok {
+		return decimal.Zero, domain.ErrNotFound
+	}
+	tick, err := tsStore.InstrumentTickSize(ctx, exchange, symbol)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			e.tickSizeCache.Store(key, decimal.Zero)
+		}
+		return decimal.Zero, err
+	}
+	e.tickSizeCache.Store(key, tick)
+	return tick, nil
 }
 
 func (e *Engine) resolveLotSize(ctx context.Context, exchange, symbol string) (int, error) {
 	if e.lotSizeResolver != nil {
-		return e.lotSizeResolver.ResolveLotSize(ctx, exchange, symbol)
+		lot, err := e.lotSizeResolver.ResolveLotSize(ctx, exchange, symbol)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				return 0, nil
+			}
+			return 0, err
+		}
+		return lot, nil
 	}
 
 	key := exchange + ":" + symbol
@@ -252,7 +308,19 @@ func (e *Engine) HandleMasterFill(ctx context.Context, fill domain.MasterFill) e
 	}
 
 	// 1. Resolve master execution prices ONCE before processing followers
-	price, triggerPrice := resolveExecutionPrices(fill)
+	price, triggerPrice, usedAvgFallback := resolveExecutionPrices(fill)
+	if usedAvgFallback && fill.AveragePrice.Sign() > 0 {
+		tickSize, tickErr := e.resolveTickSize(ctx, fill.Exchange, fill.Tradingsymbol)
+		if tickErr == nil && tickSize.Sign() > 0 {
+			price, _ = domain.SnapToTick(fill.AveragePrice, tickSize).Float64()
+		} else if tickErr != nil && !errors.Is(tickErr, domain.ErrNotFound) {
+			e.log().Warn("engine: tick size lookup failed, using unsnapped average price",
+				"exchange", fill.Exchange,
+				"symbol", fill.Tradingsymbol,
+				"error", tickErr,
+			)
+		}
+	}
 
 	// 2. Resolve lot size ONCE via cached resolver (only if scaled ratios exist)
 	one := decimal.NewFromInt(1)
@@ -402,6 +470,7 @@ func (e *Engine) HandleMasterFill(ctx context.Context, fill domain.MasterFill) e
 				e.triggerAsyncFollowerRegistration(c.followerID)
 				continue
 			}
+
 			e.log().Error("engine: follower worker channel full, dead-lettered",
 				"follower_id", c.followerID,
 				"order_id", orderID,
@@ -480,7 +549,7 @@ func (e *Engine) triggerAsyncFollowerRegistration(followerID uuid.UUID) {
 	}()
 }
 
-func resolveExecutionPrices(fill domain.MasterFill) (float64, float64) {
+func resolveExecutionPrices(fill domain.MasterFill) (float64, float64, bool) {
 	price, _ := fill.Price.Float64()
 	triggerPrice, _ := fill.TriggerPrice.Float64()
 
@@ -503,6 +572,7 @@ func resolveExecutionPrices(fill domain.MasterFill) (float64, float64) {
 	// Fallback to market execution price (AveragePrice) if LIMIT order still has no price
 	if fill.OrderType == "LIMIT" && price <= 0 {
 		price, _ = fill.AveragePrice.Float64()
+		return price, triggerPrice, true
 	}
-	return price, triggerPrice
+	return price, triggerPrice, false
 }
