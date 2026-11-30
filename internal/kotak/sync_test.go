@@ -686,6 +686,84 @@ func TestPortfolioSyncer_Execution(t *testing.T) {
 		}
 	})
 
+	t.Run("Positive: Bridge Error 300015 Triggers Renewal When Renewer Present", func(t *testing.T) {
+		t.Setenv("ENCRYPTION_KEY", "test-key-32-bytes-long-for-test!")
+		accID := uuid.New()
+		store := newMockPortfolioStore()
+		encMPIN, err := envoytradecrypto.Encrypt("123456")
+		if err != nil {
+			t.Fatalf("encrypt MPIN failed: %v", err)
+		}
+		encTOTP, err := envoytradecrypto.Encrypt("JBSWY3DPEHPK3PXP")
+		if err != nil {
+			t.Fatalf("encrypt TOTP failed: %v", err)
+		}
+		store.authInfo[accID] = domain.AccountAuthInfo{
+			BrokerAccountID:     "UCC123",
+			ApiKey:              "9876543210",
+			ApiSecret:           "consumer-key",
+			EncryptedPassword:   encMPIN,
+			EncryptedTotpSecret: encTOTP,
+			AccessToken:         sessRaw,
+			TokenExpiresAt:      &future,
+			AuthStatus:          "authenticated",
+		}
+		store.accountStatus[accID] = domain.AccountStatusActive
+
+		callCount := 0
+		bridgeThenOkAPI := &mockKotakAPI{
+			getPositionsFunc: func(ctx context.Context) ([]models.Position, error) {
+				return []models.Position{}, nil
+			},
+			getHoldingsFunc: func(ctx context.Context) ([]models.Holding, error) {
+				return []models.Holding{}, nil
+			},
+			getLimitsFunc: func(ctx context.Context, seg, exch, prod string) (*models.Limits, error) {
+				callCount++
+				if callCount == 1 {
+					return nil, &gokotakneo.APIError{
+						StatusCode: 300015,
+						Message:    "bridge API error out",
+						Err:        gokotakneo.ErrBrokerUnavailable,
+					}
+				}
+				return &models.Limits{
+					Net: decimal.NewFromInt(50000),
+				}, nil
+			},
+		}
+
+		renewalCalled := false
+		renewer := kotak.NewRenewer(store, nil)
+		renewer.LoginFunc = func(ctx context.Context, creds kotak.HeadlessLoginCredentials) (*kotak.TradeSessionJSON, error) {
+			renewalCalled = true
+			return &kotak.TradeSessionJSON{
+				Token:   "renewed-token",
+				Sid:     "renewed-sid",
+				BaseURL: "https://api.kotakneo.com",
+			}, nil
+		}
+
+		syncer := &kotak.PortfolioSyncer{
+			Store:   store,
+			Renewer: renewer,
+			APIFactory: func(consumerKey string, sess *kotak.TradeSessionJSON, proxyURL string) (kotak.SyncAPI, error) {
+				return bridgeThenOkAPI, nil
+			},
+		}
+
+		err = syncer.SyncAccountPortfolio(context.Background(), accID)
+		if err != nil {
+			t.Fatalf("expected successful recovery after renewal, got %v", err)
+		}
+		if !renewalCalled {
+			t.Errorf("expected Renewer.RenewAccount to be called on bridge error 300015")
+		}
+		if callCount != 2 {
+			t.Errorf("expected 2 calls to getLimits (initial fail + retry), got %d", callCount)
+		}
+	})
+
 	t.Run("Negative: Unrecoverable Auth Error Wipes Token And Sets Account Status Error", func(t *testing.T) {
 		accID := uuid.New()
 		store := newMockPortfolioStore()
