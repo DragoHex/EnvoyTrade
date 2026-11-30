@@ -247,7 +247,7 @@ func (s *Syncer) SyncDhan(ctx context.Context) error {
 // SyncKite streams Zerodha Kite instruments for specified exchanges and replaces Kite records.
 func (s *Syncer) SyncKite(ctx context.Context, exchanges []string) error {
 	if len(exchanges) == 0 {
-		exchanges = []string{"MCX", "NFO", "BFO"}
+		exchanges = []string{"MCX", "NFO", "BFO", "NCO"}
 	}
 
 	allInstruments := make([]domain.Instrument, 0, 50000)

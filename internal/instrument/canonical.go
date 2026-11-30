@@ -514,7 +514,7 @@ func canonicalExchange(ex string) string {
 		return "NFO"
 	case "BSE_FO", "BSE_FNO":
 		return "BFO"
-	case "MCX_FO", "MCX_COMM":
+	case "MCX_FO", "MCX_COMM", "NCO", "NSE_COMM":
 		return "MCX"
 	default:
 		return e
