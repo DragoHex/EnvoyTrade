@@ -332,3 +332,44 @@ func TestPool_TimeoutRetriesUpToCapAndFails(t *testing.T) {
 		t.Fatalf("calls = %d, want 3 (capped retries)", b.calls())
 	}
 }
+
+func TestPool_HasWorker_Lifecycle(t *testing.T) {
+	pool := worker.NewPool()
+	defer pool.Shutdown()
+
+	fid := uuid.New()
+	if pool.HasWorker(fid) {
+		t.Fatal("HasWorker should be false before registration")
+	}
+
+	pool.Register(context.Background(), fid, &fake.Broker{}, newFakeStore(), 4)
+	if !pool.HasWorker(fid) {
+		t.Fatal("HasWorker should be true after registration")
+	}
+
+	pool.Unregister(fid)
+	if pool.HasWorker(fid) {
+		t.Fatal("HasWorker should be false after unregister")
+	}
+}
+
+func TestPool_RegisterTwiceReplacesAndShutsDownCleanly(t *testing.T) {
+	pool := worker.NewPool()
+	defer pool.Shutdown()
+
+	fid := uuid.New()
+	store := newFakeStore()
+	pool.Register(context.Background(), fid, &fake.Broker{}, store, 4)
+	pool.Register(context.Background(), fid, &fake.Broker{OrderID: "SECOND"}, store, 4)
+
+	if !pool.HasWorker(fid) {
+		t.Fatal("HasWorker should remain true after re-registration")
+	}
+	if pool.Count() != 1 {
+		t.Fatalf("Count = %d, want 1", pool.Count())
+	}
+	if !pool.Dispatch(fid, domain.Job{FollowerOrderID: 99, FollowerID: fid, Quantity: 1}) {
+		t.Fatal("Dispatch failed after re-registration")
+	}
+	waitFor(t, func() bool { _, ok := store.placedFor(99); return ok })
+}

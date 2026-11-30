@@ -2,7 +2,10 @@ package engine_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -831,6 +834,274 @@ func TestHandleMasterFill_SkipsFollowerInPendingOrErrorStatus(t *testing.T) {
 				t.Errorf("follower in pending: sizing reason = %v, want %v", o.SizingReason, domain.ReasonFollowerPending)
 			}
 		}
+	}
+}
+
+
+
+
+type workerCheckingDispatcher struct {
+	mu           sync.Mutex
+	workers      map[uuid.UUID]bool
+	queueFull    map[uuid.UUID]bool
+	dispatched   []domain.Job
+}
+
+func newWorkerCheckingDispatcher() *workerCheckingDispatcher {
+	return &workerCheckingDispatcher{
+		workers:   make(map[uuid.UUID]bool),
+		queueFull: make(map[uuid.UUID]bool),
+	}
+}
+
+func (d *workerCheckingDispatcher) HasWorker(followerID uuid.UUID) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.workers[followerID]
+}
+
+func (d *workerCheckingDispatcher) Dispatch(followerID uuid.UUID, job domain.Job) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.workers[followerID] || d.queueFull[followerID] {
+		return false
+	}
+	d.dispatched = append(d.dispatched, job)
+	return true
+}
+
+type mockAsyncRegistrar struct {
+	calls atomic.Int32
+	fn    func(ctx context.Context, followerID uuid.UUID) error
+}
+
+func (m *mockAsyncRegistrar) RegisterFollower(ctx context.Context, followerID uuid.UUID) error {
+	m.calls.Add(1)
+	if m.fn != nil {
+		return m.fn(ctx, followerID)
+	}
+	return nil
+}
+
+func TestHandleMasterFill_UnregisteredFollower_TriggersAsyncSelfHealWithoutBlocking(t *testing.T) {
+	masterID := uuid.New()
+	unregFollower := uuid.New()
+	healthyFollower := uuid.New()
+
+	store := newMockEngineStore()
+	store.followLinks = []domain.FollowLink{
+		{FollowerID: unregFollower, MasterID: masterID, CloneFactor: decimal.NewFromInt(1), Enabled: true, Status: "active", AuthStatus: "authenticated"},
+		{FollowerID: healthyFollower, MasterID: masterID, CloneFactor: decimal.NewFromInt(1), Enabled: true, Status: "active", AuthStatus: "authenticated"},
+	}
+
+	disp := newWorkerCheckingDispatcher()
+	disp.workers[healthyFollower] = true
+
+	gate := make(chan struct{})
+	regDone := make(chan struct{})
+	registrar := &mockAsyncRegistrar{
+		fn: func(ctx context.Context, followerID uuid.UUID) error {
+			<-gate
+			disp.mu.Lock()
+			disp.workers[followerID] = true
+			disp.mu.Unlock()
+			close(regDone)
+			return nil
+		},
+	}
+
+	eng := engine.New(store, disp)
+	eng.SetFollowerRegistrar(registrar)
+
+	fill1 := domain.MasterFill{
+		ID: 5001, MasterID: masterID, BrokerOrderID: "BO5001",
+		Tradingsymbol: "NIFTY26D0125300CE", Exchange: "NFO",
+		TransactionType: "BUY", OrderType: "MARKET", FilledQuantity: 65,
+		Status: "COMPLETE", OrderTimestamp: time.Now(),
+	}
+
+	start := time.Now()
+	if err := eng.HandleMasterFill(context.Background(), fill1); err != nil {
+		t.Fatalf("HandleMasterFill: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("HandleMasterFill blocked on unregistered follower registration: %v", elapsed)
+	}
+
+	// Healthy follower must still have dispatched immediately
+	disp.mu.Lock()
+	dispatchedCount := len(disp.dispatched)
+	disp.mu.Unlock()
+	if dispatchedCount != 1 {
+		t.Fatalf("dispatchedCount = %d, want 1", dispatchedCount)
+	}
+
+	// Unregistered follower order must clearly state worker not registered
+	store.mu.Lock()
+	var unregErr string
+	for _, msg := range store.failedOrders {
+		unregErr = msg
+	}
+	store.mu.Unlock()
+	if !strings.Contains(unregErr, "worker not registered") {
+		t.Fatalf("failedOrders = %q, want 'worker not registered'", unregErr)
+	}
+
+	// Unblock async registration and verify next fill dispatches to both followers
+	close(gate)
+	select {
+	case <-regDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("async registration did not complete")
+	}
+
+	fill2 := fill1
+	fill2.ID = 5002
+	fill2.BrokerOrderID = "BO5002"
+	if err := eng.HandleMasterFill(context.Background(), fill2); err != nil {
+		t.Fatalf("HandleMasterFill fill2: %v", err)
+	}
+	disp.mu.Lock()
+	dispatchedTotal := len(disp.dispatched)
+	disp.mu.Unlock()
+	if dispatchedTotal != 3 {
+		t.Fatalf("expected 3 total dispatched jobs after self-heal, got %d", dispatchedTotal)
+	}
+}
+
+func TestHandleMasterFill_RegisteredFollowerQueueFull_DoesNotTriggerSelfHeal(t *testing.T) {
+	masterID := uuid.New()
+	fullFollower := uuid.New()
+
+	store := newMockEngineStore()
+	store.followLinks = []domain.FollowLink{
+		{FollowerID: fullFollower, MasterID: masterID, CloneFactor: decimal.NewFromInt(1), Enabled: true, Status: "active", AuthStatus: "authenticated"},
+	}
+
+	disp := newWorkerCheckingDispatcher()
+	disp.workers[fullFollower] = true
+	disp.queueFull[fullFollower] = true
+
+	registrar := &mockAsyncRegistrar{}
+	eng := engine.New(store, disp)
+	eng.SetFollowerRegistrar(registrar)
+
+	fill := domain.MasterFill{
+		ID: 5003, MasterID: masterID, BrokerOrderID: "BO5003",
+		Tradingsymbol: "RELIANCE", Exchange: "NSE",
+		TransactionType: "BUY", OrderType: "MARKET", FilledQuantity: 10,
+		Status: "COMPLETE", OrderTimestamp: time.Now(),
+	}
+	if err := eng.HandleMasterFill(context.Background(), fill); err != nil {
+		t.Fatalf("HandleMasterFill: %v", err)
+	}
+
+	time.Sleep(30 * time.Millisecond)
+	if registrar.calls.Load() != 0 {
+		t.Fatalf("expected 0 RegisterFollower calls when worker exists and channel is full, got %d", registrar.calls.Load())
+	}
+	store.mu.Lock()
+	msg := store.failedOrders[1]
+	store.mu.Unlock()
+	if !strings.Contains(msg, "worker channel full") {
+		t.Fatalf("failed order error = %q, want 'worker channel full'", msg)
+	}
+}
+
+func TestHandleMasterFill_UnregisteredFollower_DeduplicatesAndRecoversPanic(t *testing.T) {
+	masterID := uuid.New()
+	unregFollower := uuid.New()
+
+	store := newMockEngineStore()
+	store.followLinks = []domain.FollowLink{
+		{FollowerID: unregFollower, MasterID: masterID, CloneFactor: decimal.NewFromInt(1), Enabled: true, Status: "active", AuthStatus: "authenticated"},
+	}
+
+	disp := newWorkerCheckingDispatcher()
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	var once sync.Once
+	registrar := &mockAsyncRegistrar{
+		fn: func(ctx context.Context, _ uuid.UUID) error {
+			once.Do(func() { close(started) })
+			<-gate
+			panic("boom in async registrar")
+		},
+	}
+
+	eng := engine.New(store, disp)
+	eng.SetFollowerRegistrar(registrar)
+
+	for i := 0; i < 5; i++ {
+		fill := domain.MasterFill{
+			ID: int64(5100 + i), MasterID: masterID, BrokerOrderID: "BO" + string(rune('A'+i)),
+			Tradingsymbol: "RELIANCE", Exchange: "NSE",
+			TransactionType: "BUY", OrderType: "MARKET", FilledQuantity: 10,
+			Status: "COMPLETE", OrderTimestamp: time.Now(),
+		}
+		if err := eng.HandleMasterFill(context.Background(), fill); err != nil {
+			t.Fatalf("HandleMasterFill %d: %v", i, err)
+		}
+	}
+
+	<-started
+	time.Sleep(20 * time.Millisecond)
+	if calls := registrar.calls.Load(); calls != 1 {
+		close(gate)
+		t.Fatalf("expected concurrent self-heals to deduplicate to 1 call, got %d", calls)
+	}
+	close(gate)
+	time.Sleep(30 * time.Millisecond)
+
+	// After panic recovered & cleared, a new fill can retry registration cleanly
+	registrar.fn = func(ctx context.Context, _ uuid.UUID) error { return errors.New("still down") }
+	fillNext := domain.MasterFill{
+		ID: 5200, MasterID: masterID, BrokerOrderID: "BONEXT",
+		Tradingsymbol: "RELIANCE", Exchange: "NSE",
+		TransactionType: "BUY", OrderType: "MARKET", FilledQuantity: 10,
+		Status: "COMPLETE", OrderTimestamp: time.Now(),
+	}
+	_ = eng.HandleMasterFill(context.Background(), fillNext)
+	time.Sleep(30 * time.Millisecond)
+	if calls := registrar.calls.Load(); calls != 2 {
+		t.Fatalf("expected retry after panic cleanup, got %d calls", calls)
+	}
+}
+
+func TestHandleMasterFill_DispatcherWithoutHasWorker_PreservesLegacyError(t *testing.T) {
+	masterID := uuid.New()
+	followerID := uuid.New()
+
+	store := newMockEngineStore()
+	store.followLinks = []domain.FollowLink{
+		{FollowerID: followerID, MasterID: masterID, CloneFactor: decimal.NewFromInt(1), Enabled: true, Status: "active", AuthStatus: "authenticated"},
+	}
+
+	disp := newMockDispatcher()
+	disp.refusedUsers[followerID] = true
+	registrar := &mockAsyncRegistrar{}
+	eng := engine.New(store, disp)
+	eng.SetFollowerRegistrar(registrar)
+
+	fill := domain.MasterFill{
+		ID: 5300, MasterID: masterID, BrokerOrderID: "BO5300",
+		Tradingsymbol: "RELIANCE", Exchange: "NSE",
+		TransactionType: "BUY", OrderType: "MARKET", FilledQuantity: 10,
+		Status: "COMPLETE", OrderTimestamp: time.Now(),
+	}
+	if err := eng.HandleMasterFill(context.Background(), fill); err != nil {
+		t.Fatalf("HandleMasterFill: %v", err)
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	if registrar.calls.Load() != 0 {
+		t.Fatalf("expected 0 RegisterFollower calls when dispatcher lacks HasWorker, got %d", registrar.calls.Load())
+	}
+	store.mu.Lock()
+	msg := store.failedOrders[1]
+	store.mu.Unlock()
+	if !strings.Contains(msg, "worker channel full") {
+		t.Fatalf("failed order error = %q, want legacy 'worker channel full'", msg)
 	}
 }
 

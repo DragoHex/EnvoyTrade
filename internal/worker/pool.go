@@ -139,6 +139,14 @@ func (p *Pool) Count() int {
 	return len(p.workers)
 }
 
+// HasWorker reports whether a worker goroutine is currently registered for followerID.
+func (p *Pool) HasWorker(followerID uuid.UUID) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.workers[followerID]
+	return ok
+}
+
 // Shutdown signals every worker goroutine to stop and waits for them to
 // exit. Safe to call more than once.
 func (p *Pool) Shutdown() {

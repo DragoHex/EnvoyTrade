@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -1113,6 +1115,238 @@ func TestRunSyncInstruments_UpstreamKiteFailure(t *testing.T) {
 	err := runSyncInstruments(slog.Default(), []string{"-broker=kite"})
 	if err == nil || !strings.Contains(err.Error(), "sync kite instruments: timeout reading csv") {
 		t.Fatalf("expected kite error, got: %v", err)
+	}
+}
+
+type mockResolveSyncer struct {
+	syncNowID       uuid.UUID
+	debouncedID     uuid.UUID
+	syncErr         error
+	onSyncNow       func(uuid.UUID)
+	syncNowCalls    int
+	debouncedCalls  int
+}
+
+func (m *mockResolveSyncer) SyncAccountPortfolio(_ context.Context, id uuid.UUID) error {
+	m.debouncedCalled(id)
+	return m.syncErr
+}
+
+func (m *mockResolveSyncer) debouncedCalled(id uuid.UUID) {
+	m.debouncedID = id
+	m.debouncedCalls++
+}
+
+func (m *mockResolveSyncer) SyncNow(_ context.Context, id uuid.UUID) error {
+	m.syncNowID = id
+	m.syncNowCalls++
+	if m.onSyncNow != nil {
+		m.onSyncNow(id)
+	}
+	return m.syncErr
+}
+
+func TestResolveBroker_ExpiredToken_UsesSyncNowWhenSupported(t *testing.T) {
+	ctx := context.Background()
+	fid := uuid.New()
+	expired := time.Now().Add(-1 * time.Hour)
+	store := &mockResolverStore{
+		accounts: map[uuid.UUID]domain.AccountAuthInfo{
+			fid: {
+				ID:                  fid,
+				Role:                "follower",
+				Broker:              "testbroker",
+				ApiKey:              "key-1",
+				AccessToken:         "stale-token",
+				AuthStatus:          "error",
+				TokenExpiresAt:      &expired,
+				IPAddress:           "192.168.1.10",
+				EncryptedPassword:   "enc-pass",
+				EncryptedTotpSecret: "enc-totp",
+			},
+		},
+		proxies: map[string]domain.ProxyIP{
+			"192.168.1.10": {IPAddress: "192.168.1.10", Host: "proxy.internal", Port: 8080},
+		},
+	}
+
+	syncer := &mockResolveSyncer{
+		onSyncNow: func(id uuid.UUID) {
+			acc := store.accounts[id]
+			acc.AccessToken = "fresh-token"
+			acc.AuthStatus = "authenticated"
+			future := time.Now().Add(6 * time.Hour)
+			acc.TokenExpiresAt = &future
+			store.accounts[id] = acc
+		},
+	}
+
+	resolver := setupTestResolver(store)
+	resolver.syncer = syncer
+
+	b, err := resolver.ResolveBroker(ctx, fid)
+	if err != nil {
+		t.Fatalf("ResolveBroker failed: %v", err)
+	}
+	if b == nil {
+		t.Fatal("expected non-nil broker")
+	}
+	if syncer.syncNowCalls != 1 || syncer.syncNowID != fid {
+		t.Errorf("SyncNow calls=%d id=%v, want 1 and %v", syncer.syncNowCalls, syncer.syncNowID, fid)
+	}
+	if syncer.debouncedCalls != 0 {
+		t.Errorf("expected SyncAccountPortfolio NOT to be called when SyncNow is implemented, got %d", syncer.debouncedCalls)
+	}
+}
+
+func TestResolveBroker_ValidToken_SkipsSync(t *testing.T) {
+	ctx := context.Background()
+	fid := uuid.New()
+	future := time.Now().Add(4 * time.Hour)
+	store := &mockResolverStore{
+		accounts: map[uuid.UUID]domain.AccountAuthInfo{
+			fid: {
+				ID:                  fid,
+				Role:                "follower",
+				Broker:              "testbroker",
+				ApiKey:              "key-1",
+				AccessToken:         "valid-token",
+				AuthStatus:          "authenticated",
+				TokenExpiresAt:      &future,
+				IPAddress:           "192.168.1.10",
+				EncryptedPassword:   "enc-pass",
+				EncryptedTotpSecret: "enc-totp",
+			},
+		},
+		proxies: map[string]domain.ProxyIP{
+			"192.168.1.10": {IPAddress: "192.168.1.10", Host: "proxy.internal", Port: 8080},
+		},
+	}
+
+	syncer := &mockResolveSyncer{}
+	resolver := setupTestResolver(store)
+	resolver.syncer = syncer
+
+	b, err := resolver.ResolveBroker(ctx, fid)
+	if err != nil {
+		t.Fatalf("ResolveBroker failed: %v", err)
+	}
+	if b == nil {
+		t.Fatal("expected non-nil broker")
+	}
+	if syncer.syncNowCalls != 0 || syncer.debouncedCalls != 0 {
+		t.Errorf("expected zero sync calls for valid token, got syncNow=%d debounced=%d", syncer.syncNowCalls, syncer.debouncedCalls)
+	}
+}
+
+func TestResolveBroker_SyncNowFailure_DoesNotPanicAndContinuesResolution(t *testing.T) {
+	ctx := context.Background()
+	fid := uuid.New()
+	store := &mockResolverStore{
+		accounts: map[uuid.UUID]domain.AccountAuthInfo{
+			fid: {
+				ID:                  fid,
+				Role:                "follower",
+				Broker:              "testbroker",
+				ApiKey:              "key-1",
+				AccessToken:         "",
+				AuthStatus:          "error",
+				IPAddress:           "192.168.1.10",
+				EncryptedPassword:   "enc-pass",
+				EncryptedTotpSecret: "enc-totp",
+			},
+		},
+		proxies: map[string]domain.ProxyIP{
+			"192.168.1.10": {IPAddress: "192.168.1.10", Host: "proxy.internal", Port: 8080},
+		},
+	}
+
+	syncer := &mockResolveSyncer{syncErr: errors.New("totp rejected")}
+	resolver := setupTestResolver(store)
+	resolver.syncer = syncer
+
+	b, err := resolver.ResolveBroker(ctx, fid)
+	if err != nil {
+		t.Fatalf("ResolveBroker error = %v", err)
+	}
+	if b == nil {
+		t.Fatal("expected broker instance even when token sync failed")
+	}
+	if syncer.syncNowCalls != 1 {
+		t.Errorf("SyncNow calls = %d, want 1", syncer.syncNowCalls)
+	}
+}
+
+type flakyFollowerRegistrar struct {
+	calls []uuid.UUID
+	errs  map[uuid.UUID]error
+}
+
+func (f *flakyFollowerRegistrar) RegisterFollower(_ context.Context, id uuid.UUID) error {
+	f.calls = append(f.calls, id)
+	return f.errs[id]
+}
+
+func TestReconcileMissingFollowerWorkers_RegistersOnlyActiveGroupedMissing(t *testing.T) {
+	pool := worker.NewPool()
+	defer pool.Shutdown()
+
+	gid := uuid.New()
+	mid := uuid.New()
+	fMissing := uuid.New()
+	fAlready := uuid.New()
+	fInactive := uuid.New()
+	fUngrouped := uuid.New()
+	masterAcc := uuid.New()
+
+	pool.Register(context.Background(), fAlready, &fake.Broker{}, &mockWorkerStore{}, 4)
+
+	accs := []domain.Account{
+		{ID: fMissing, Role: "follower", Active: true, GroupID: &gid, MasterID: &mid},
+		{ID: fAlready, Role: "follower", Active: true, GroupID: &gid, MasterID: &mid},
+		{ID: fInactive, Role: "follower", Active: false, GroupID: &gid, MasterID: &mid},
+		{ID: fUngrouped, Role: "follower", Active: true, GroupID: nil, MasterID: nil},
+		{ID: masterAcc, Role: "master", Active: true, GroupID: &gid},
+	}
+
+	reg := &mockFollowerRegistrar{}
+	reconcileMissingFollowerWorkers(context.Background(), accs, pool, reg, slog.Default())
+
+	if len(reg.registered) != 1 || reg.registered[0] != fMissing {
+		t.Fatalf("registered = %v, want [%v]", reg.registered, fMissing)
+	}
+}
+
+func TestReconcileMissingFollowerWorkers_ErrorLoggedAndContinues(t *testing.T) {
+	pool := worker.NewPool()
+	defer pool.Shutdown()
+
+	gid := uuid.New()
+	fFail := uuid.New()
+	fOK := uuid.New()
+
+	accs := []domain.Account{
+		{ID: fFail, Role: "follower", Active: true, GroupID: &gid},
+		{ID: fOK, Role: "follower", Active: true, GroupID: &gid},
+	}
+
+	reg := &flakyFollowerRegistrar{
+		errs: map[uuid.UUID]error{
+			fFail: errors.New("proxy dial timeout"),
+		},
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	reconcileMissingFollowerWorkers(context.Background(), accs, pool, reg, logger)
+
+	if len(reg.calls) != 2 || reg.calls[0] != fFail || reg.calls[1] != fOK {
+		t.Fatalf("calls = %v, want [%v, %v]", reg.calls, fFail, fOK)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "periodic missing worker reconciliation failed") || !strings.Contains(logs, "proxy dial timeout") {
+		t.Errorf("expected warning log for failed reconciliation, got: %s", logs)
 	}
 }
 

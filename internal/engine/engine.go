@@ -42,6 +42,18 @@ type Dispatcher interface {
 	Dispatch(followerID uuid.UUID, job domain.Job) bool
 }
 
+// WorkerChecker optionally inspects whether a follower currently has a registered
+// worker goroutine so Engine can distinguish an unregistered worker from a full queue.
+type WorkerChecker interface {
+	HasWorker(followerID uuid.UUID) bool
+}
+
+// FollowerRegistrar optionally registers a missing follower worker asynchronously
+// so subsequent master fills recover without blocking current fan-out.
+type FollowerRegistrar interface {
+	RegisterFollower(ctx context.Context, followerID uuid.UUID) error
+}
+
 // ExecutionRecorder records master fill fan-out events into telemetry or feed.
 type ExecutionRecorder interface {
 	Record(event domain.ExecutionEvent)
@@ -59,7 +71,9 @@ type Engine struct {
 	Logger            *slog.Logger
 	ExecutionRecorder ExecutionRecorder
 	lotSizeResolver   LotSizeResolver
+	followerRegistrar FollowerRegistrar
 	lotSizeCache      sync.Map
+	healingFollowers  sync.Map
 	killSwitch        atomic.Bool
 	killSwitchStatus  atomic.Pointer[domain.KillSwitchStatus]
 }
@@ -72,6 +86,12 @@ func New(store Store, dispatcher Dispatcher) *Engine {
 // SetLotSizeResolver configures an external lot size resolver (e.g. instrument.Cache).
 func (e *Engine) SetLotSizeResolver(resolver LotSizeResolver) {
 	e.lotSizeResolver = resolver
+}
+
+// SetFollowerRegistrar configures an optional non-blocking background registrar
+// to self-heal active followers missing from the worker pool.
+func (e *Engine) SetFollowerRegistrar(registrar FollowerRegistrar) {
+	e.followerRegistrar = registrar
 }
 
 // IsKillSwitchEngaged returns whether the emergency fan-out kill switch is active.
@@ -366,6 +386,22 @@ func (e *Engine) HandleMasterFill(ctx context.Context, fill domain.MasterFill) e
 		}
 
 		if !e.dispatcher.Dispatch(c.followerID, job) {
+			checker, hasChecker := e.dispatcher.(WorkerChecker)
+			if hasChecker && !checker.HasWorker(c.followerID) {
+				e.log().Error("engine: follower worker not registered, dead-lettered",
+					"follower_id", c.followerID,
+					"order_id", orderID,
+				)
+				if err := e.store.UpdateFollowerOrderFailed(ctx, orderID, domain.TerminalDeadLettered,
+					"worker not registered: follower worker not initialized"); err != nil {
+					e.log().Warn("engine: failed to mark unregistered follower order",
+						"order_id", orderID,
+						"error", err,
+					)
+				}
+				e.triggerAsyncFollowerRegistration(c.followerID)
+				continue
+			}
 			e.log().Error("engine: follower worker channel full, dead-lettered",
 				"follower_id", c.followerID,
 				"order_id", orderID,
@@ -407,6 +443,41 @@ func (e *Engine) HandleMasterFill(ctx context.Context, fill domain.MasterFill) e
 	}
 
 	return e.store.SetMasterFillDispatchState(ctx, fill.ID, domain.DispatchDispatched)
+}
+
+// triggerAsyncFollowerRegistration launches at most one background registration
+// attempt per missing followerID without blocking the fan-out hot path.
+func (e *Engine) triggerAsyncFollowerRegistration(followerID uuid.UUID) {
+	if e.followerRegistrar == nil {
+		return
+	}
+	if _, loaded := e.healingFollowers.LoadOrStore(followerID, struct{}{}); loaded {
+		return
+	}
+	go func() {
+		defer e.healingFollowers.Delete(followerID)
+		defer func() {
+			if r := recover(); r != nil {
+				e.log().Error("engine: async follower registration panicked",
+					"follower_id", followerID,
+					"panic", r,
+				)
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := e.followerRegistrar.RegisterFollower(ctx, followerID); err != nil {
+			e.log().Warn("engine: async follower self-heal registration failed",
+				"follower_id", followerID,
+				"error", err,
+			)
+		} else {
+			e.log().Info("engine: async follower self-heal registered worker",
+				"follower_id", followerID,
+			)
+		}
+	}()
 }
 
 func resolveExecutionPrices(fill domain.MasterFill) (float64, float64) {

@@ -216,3 +216,109 @@ func TestPostAction_SyncPositions_SyncerError_Returns500(t *testing.T) {
 		t.Fatalf("status = %d, want 500; body=%s", w.Code, w.Body.String())
 	}
 }
+
+type mockSyncNowSyncer struct {
+	debouncedID uuid.UUID
+	syncNowID   uuid.UUID
+	err         error
+}
+
+func (m *mockSyncNowSyncer) SyncAccountPortfolio(_ context.Context, id uuid.UUID) error {
+	m.debouncedID = id
+	return m.err
+}
+
+func (m *mockSyncNowSyncer) SyncNow(_ context.Context, id uuid.UUID) error {
+	m.syncNowID = id
+	return m.err
+}
+
+func TestPostAction_SyncPositions_FollowerCallsSyncNowAndRegistersWorker(t *testing.T) {
+	followerID := uuid.New()
+	store := &stubStore{
+		accountRoles: map[uuid.UUID]string{followerID: "follower"},
+	}
+	syncer := &mockSyncNowSyncer{}
+	registrar := &stubFollowerRegistrar{}
+	r := httpapi.NewRouter(
+		store,
+		&stubActionEngine{},
+		httpapi.WithPortfolioSyncer(syncer),
+		httpapi.WithFollowerRegistrar(registrar),
+	)
+
+	body, _ := json.Marshal(map[string]string{"type": "sync_positions"})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/accounts/"+followerID.String()+"/actions", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202; body=%s", w.Code, w.Body.String())
+	}
+	if len(registrar.registered) != 1 || registrar.registered[0] != followerID {
+		t.Fatalf("registered = %v, want [%v]", registrar.registered, followerID)
+	}
+	if syncer.syncNowID != followerID {
+		t.Errorf("SyncNow called with %v, want %v", syncer.syncNowID, followerID)
+	}
+	if syncer.debouncedID != uuid.Nil {
+		t.Errorf("debounced SyncAccountPortfolio should not be called when SyncNow is available (called with %v)", syncer.debouncedID)
+	}
+}
+
+func TestPostAction_SyncPositions_SyncNowError_Returns500(t *testing.T) {
+	followerID := uuid.New()
+	store := &stubStore{
+		accountRoles: map[uuid.UUID]string{followerID: "follower"},
+	}
+	syncer := &mockSyncNowSyncer{err: errors.New("kite auth expired")}
+	registrar := &stubFollowerRegistrar{}
+	r := httpapi.NewRouter(
+		store,
+		&stubActionEngine{},
+		httpapi.WithPortfolioSyncer(syncer),
+		httpapi.WithFollowerRegistrar(registrar),
+	)
+
+	body, _ := json.Marshal(map[string]string{"type": "sync_positions"})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/accounts/"+followerID.String()+"/actions", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body=%s", w.Code, w.Body.String())
+	}
+	if syncer.syncNowID != followerID {
+		t.Errorf("SyncNow called with %v, want %v", syncer.syncNowID, followerID)
+	}
+}
+
+func TestPostAction_SyncPositions_MasterDoesNotRegisterFollower(t *testing.T) {
+	masterID := uuid.New()
+	store := &stubStore{
+		accountRoles: map[uuid.UUID]string{masterID: "master"},
+	}
+	syncer := &mockSyncNowSyncer{}
+	registrar := &stubFollowerRegistrar{}
+	r := httpapi.NewRouter(
+		store,
+		&stubActionEngine{},
+		httpapi.WithPortfolioSyncer(syncer),
+		httpapi.WithFollowerRegistrar(registrar),
+	)
+
+	body, _ := json.Marshal(map[string]string{"type": "sync_positions"})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/accounts/"+masterID.String()+"/actions", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202; body=%s", w.Code, w.Body.String())
+	}
+	if len(registrar.registered) != 0 {
+		t.Errorf("registered = %v, want empty for master account", registrar.registered)
+	}
+	if syncer.syncNowID != masterID {
+		t.Errorf("SyncNow called with %v, want %v", syncer.syncNowID, masterID)
+	}
+}

@@ -501,6 +501,7 @@ func run(logger *slog.Logger) error {
 		kotakSyncer: rawKotakSyncer,
 	}
 	syncer := kite.NewDebouncedSyncer(multiSyncer, 500*time.Millisecond)
+	syncer.Logger = logger.With("component", "portfolio_sync_debouncer")
 
 	brokerResolver := &serverBrokerResolver{
 		store:    store,
@@ -532,6 +533,7 @@ func run(logger *slog.Logger) error {
 
 	eng := engine.New(store, workerPool)
 	eng.SetLotSizeResolver(instrumentCache)
+	eng.SetFollowerRegistrar(followerRegistrar)
 	eng.Logger = logger.With("component", "engine")
 	execFeed := telemetry.NewExecutionFeed(25)
 	eng.ExecutionRecorder = execFeed
@@ -748,6 +750,7 @@ func run(logger *slog.Logger) error {
 						_ = syncer.SyncAccountPortfolio(ctx, a.ID)
 					}
 				}
+				reconcileMissingFollowerWorkers(ctx, accs, workerPool, followerRegistrar, logger)
 			}
 		}
 	}()
@@ -894,6 +897,10 @@ func (m *multiBrokerSyncer) SyncAccountPortfolio(ctx context.Context, accountID 
 	return syncErr
 }
 
+type syncNowSyncer interface {
+	SyncNow(ctx context.Context, accountID uuid.UUID) error
+}
+
 type serverBrokerResolver struct {
 	store    brokerResolverStore
 	registry *broker.Registry
@@ -912,7 +919,13 @@ func (r *serverBrokerResolver) ResolveBroker(ctx context.Context, accountID uuid
 
 	if (authInfo.AccessToken == "" || authInfo.AuthStatus == "error" || (authInfo.TokenExpiresAt != nil && !time.Now().Before(*authInfo.TokenExpiresAt))) &&
 		authInfo.EncryptedPassword != "" && authInfo.EncryptedTotpSecret != "" && r.syncer != nil {
-		if err := r.syncer.SyncAccountPortfolio(ctx, accountID); err == nil {
+		var syncErr error
+		if sn, ok := r.syncer.(syncNowSyncer); ok {
+			syncErr = sn.SyncNow(ctx, accountID)
+		} else {
+			syncErr = r.syncer.SyncAccountPortfolio(ctx, accountID)
+		}
+		if syncErr == nil {
 			if refreshed, err := r.store.AccountAuthInfo(ctx, accountID); err == nil {
 				authInfo = refreshed
 			}
@@ -1028,6 +1041,46 @@ type masterTickerRestarter interface {
 
 type followerRegistrar interface {
 	RegisterFollower(ctx context.Context, followerID uuid.UUID) error
+}
+
+type workerExistenceChecker interface {
+	HasWorker(followerID uuid.UUID) bool
+}
+
+// reconcileMissingFollowerWorkers repairs drift between active grouped followers in
+// Postgres and live worker goroutines in workerPool during the periodic background sweep.
+func reconcileMissingFollowerWorkers(
+	ctx context.Context,
+	accs []domain.Account,
+	pool workerExistenceChecker,
+	registrar followerRegistrar,
+	logger *slog.Logger,
+) {
+	if pool == nil || registrar == nil {
+		return
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	for _, a := range accs {
+		if a.Role != "follower" || !a.Active || (a.GroupID == nil && a.MasterID == nil) {
+			continue
+		}
+		if pool.HasWorker(a.ID) {
+			continue
+		}
+		if err := registerFollowerWithTimeout(ctx, registrar, a.ID); err != nil {
+			logger.Warn("periodic missing worker reconciliation failed", "follower_id", a.ID, "error", err)
+			continue
+		}
+		logger.Info("periodic missing worker reconciliation registered follower", "follower_id", a.ID)
+	}
+}
+
+func registerFollowerWithTimeout(ctx context.Context, registrar followerRegistrar, followerID uuid.UUID) error {
+	regCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return registrar.RegisterFollower(regCtx, followerID)
 }
 
 func handleTokenRefreshed(
