@@ -837,8 +837,332 @@ func TestHandleMasterFill_SkipsFollowerInPendingOrErrorStatus(t *testing.T) {
 	}
 }
 
+type mockLotSizeResolver struct {
+	lot int
+	err error
+}
 
+func (m *mockLotSizeResolver) ResolveLotSize(ctx context.Context, exchange, tradingsymbol string) (int, error) {
+	return m.lot, m.err
+}
 
+func TestEngine_LotSizeResolverNotFound_IsolatesToReasonBadInstrumentAndDispatchesOneToOne(t *testing.T) {
+	store := newMockEngineStore()
+	disp := newMockDispatcher()
+	eng := engine.New(store, disp)
+
+	resolver := &mockLotSizeResolver{
+		lot: 0,
+		err: domain.ErrNotFound,
+	}
+	eng.SetLotSizeResolver(resolver)
+
+	masterID := uuid.New()
+	followerOneToOneID := uuid.New()
+	followerScaledID := uuid.New()
+
+	store.followLinks = []domain.FollowLink{
+		{
+			FollowerID:     followerOneToOneID,
+			MasterID:       masterID,
+			CloneFactor:   decimal.NewFromFloat(1.0),
+			MaxQtyPerOrder: 0,
+			Enabled:        true,
+			Status:         "active",
+			AuthStatus:     "authenticated",
+		},
+		{
+			FollowerID:     followerScaledID,
+			MasterID:       masterID,
+			CloneFactor:   decimal.NewFromFloat(3.0),
+			MaxQtyPerOrder: 0,
+			Enabled:        true,
+			Status:         "active",
+			AuthStatus:     "authenticated",
+		},
+	}
+
+	fill := domain.MasterFill{
+		ID:              999,
+		MasterID:        masterID,
+		Exchange:        "MCX",
+		Tradingsymbol:   "CRUDEOILM17NOV267950PE",
+		FilledQuantity:  10,
+		TransactionType: "BUY",
+		Product:         "NRML",
+		OrderType:       "MARKET",
+		Status:          "COMPLETE",
+		OrderTimestamp:  time.Now(),
+	}
+
+	err := eng.HandleMasterFill(context.Background(), fill)
+	if err != nil {
+		t.Fatalf("HandleMasterFill should not fail when lot size is not found; expected graceful isolation, got: %v", err)
+	}
+
+	// 1:1 follower must be dispatched!
+	if len(disp.dispatched) != 1 {
+		t.Fatalf("expected 1 dispatched order (for 1:1 follower), got %d", len(disp.dispatched))
+	}
+	if disp.dispatched[0].Quantity != 10 {
+		t.Errorf("expected dispatched qty = 10, got %d", disp.dispatched[0].Quantity)
+	}
+
+	// Both follower orders must be recorded in DB
+	if len(store.insertedOrders) != 2 {
+		t.Fatalf("expected 2 inserted follower orders in DB, got %d", len(store.insertedOrders))
+	}
+
+	for _, o := range store.insertedOrders {
+		if o.FollowerID == followerOneToOneID {
+			if o.IntendedQty != 10 || o.SizingReason != domain.ReasonOK {
+				t.Errorf("1:1 follower: got qty=%d, reason=%v; want qty=10, reason=%v", o.IntendedQty, o.SizingReason, domain.ReasonOK)
+			}
+		} else if o.FollowerID == followerScaledID {
+			if o.IntendedQty != 0 || o.SizingReason != domain.ReasonBadInstrument {
+				t.Errorf("scaled follower: got qty=%d, reason=%v; want qty=0, reason=%v", o.IntendedQty, o.SizingReason, domain.ReasonBadInstrument)
+			}
+		}
+	}
+
+	// Master fill must be marked dispatched
+	if len(store.setMasterFillDispatchState) != 1 || store.setMasterFillDispatchState[0] != domain.DispatchDispatched {
+		t.Errorf("expected master fill to be marked dispatched, got %v", store.setMasterFillDispatchState)
+	}
+}
+
+func TestEngine_LotSizeResolverTransientError_ReturnsError(t *testing.T) {
+	store := newMockEngineStore()
+	disp := newMockDispatcher()
+	eng := engine.New(store, disp)
+
+	resolver := &mockLotSizeResolver{
+		lot: 0,
+		err: context.DeadlineExceeded,
+	}
+	eng.SetLotSizeResolver(resolver)
+
+	masterID := uuid.New()
+	store.followLinks = []domain.FollowLink{
+		{
+			FollowerID:   uuid.New(),
+			MasterID:     masterID,
+			CloneFactor: decimal.NewFromFloat(2.0),
+			Enabled:      true,
+			Status:       "active",
+			AuthStatus:   "authenticated",
+		},
+	}
+
+	fill := domain.MasterFill{
+		ID:              1000,
+		MasterID:        masterID,
+		Exchange:        "MCX",
+		Tradingsymbol:   "CRUDEOIL26NOV",
+		FilledQuantity:  10,
+		TransactionType: "BUY",
+		Product:         "NRML",
+		OrderType:       "MARKET",
+		Status:          "COMPLETE",
+		OrderTimestamp:  time.Now(),
+	}
+
+	err := eng.HandleMasterFill(context.Background(), fill)
+	if err == nil {
+		t.Fatalf("expected transient error to be returned, got nil")
+	}
+}
+
+type mockTickSizeResolver struct {
+	mu    sync.Mutex
+	ticks map[string]decimal.Decimal
+	err   error
+	calls int
+}
+
+func (m *mockTickSizeResolver) ResolveTickSize(ctx context.Context, exchange, tradingsymbol string) (decimal.Decimal, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	if m.err != nil {
+		return decimal.Zero, m.err
+	}
+	if t, ok := m.ticks[exchange+":"+tradingsymbol]; ok {
+		return t, nil
+	}
+	return decimal.Zero, domain.ErrNotFound
+}
+
+type mockExecutionRecorder struct {
+	events []domain.ExecutionEvent
+}
+
+func (m *mockExecutionRecorder) Record(ev domain.ExecutionEvent) {
+	m.events = append(m.events, ev)
+}
+
+func TestEngine_LimitOrder_TickSnapping(t *testing.T) {
+	setupEngine := func(resolver engine.TickSizeResolver, cloneFactor decimal.Decimal) (*engine.Engine, *mockDispatcher, *mockExecutionRecorder) {
+		store := newMockEngineStore()
+		store.lotSizes["BFO:SENSEX26N1282100PE"] = 20
+		store.lotSizes["MCX:CRUDEOILM17NOV268050CE"] = 1
+		disp := newMockDispatcher()
+		rec := &mockExecutionRecorder{}
+		eng := engine.New(store, disp)
+		eng.ExecutionRecorder = rec
+		if resolver != nil {
+			eng.SetTickSizeResolver(resolver)
+		}
+		masterID := uuid.New()
+		store.followLinks = []domain.FollowLink{
+			{
+				FollowerID:  uuid.New(),
+				MasterID:    masterID,
+				CloneFactor: cloneFactor,
+				Enabled:     true,
+				Status:      "active",
+				AuthStatus:  "authenticated",
+			},
+		}
+		return eng, disp, rec
+	}
+
+	t.Run("snaps Kotak AveragePrice fallback down to 0.05 tick with clone_factor=1 and records snapped telemetry", func(t *testing.T) {
+		res := &mockTickSizeResolver{ticks: map[string]decimal.Decimal{"BFO:SENSEX26N1282100PE": decimal.NewFromFloat(0.05)}}
+		eng, disp, rec := setupEngine(res, decimal.NewFromInt(1))
+
+		fill := domain.MasterFill{
+			ID:              17149,
+			MasterID:        uuid.New(),
+			Exchange:        "BFO",
+			Tradingsymbol:   "SENSEX26N1282100PE",
+			FilledQuantity:  100,
+			TransactionType: "BUY",
+			Product:         "NRML",
+			OrderType:       "LIMIT",
+			Price:           decimal.Zero,
+			AveragePrice:    decimal.NewFromFloat(196.66),
+			Status:          "COMPLETE",
+			OrderTimestamp:  time.Now(),
+		}
+		if err := eng.HandleMasterFill(context.Background(), fill); err != nil {
+			t.Fatalf("HandleMasterFill: %v", err)
+		}
+		if len(disp.dispatched) != 1 || disp.dispatched[0].Price != 196.65 {
+			t.Fatalf("dispatched price = %v, want 196.65", disp.dispatched)
+		}
+		if len(rec.events) != 1 || rec.events[0].Price != 196.65 {
+			t.Fatalf("ExecutionEvent.Price = %v, want 196.65", rec.events)
+		}
+	})
+
+	t.Run("snaps Kotak AveragePrice fallback up to 0.05 tick with scaled clone_factor=2", func(t *testing.T) {
+		res := &mockTickSizeResolver{ticks: map[string]decimal.Decimal{"MCX:CRUDEOILM17NOV268050CE": decimal.NewFromFloat(0.05)}}
+		eng, disp, _ := setupEngine(res, decimal.NewFromInt(2))
+
+		fill := domain.MasterFill{
+			ID:              17228,
+			MasterID:        uuid.New(),
+			Exchange:        "MCX",
+			Tradingsymbol:   "CRUDEOILM17NOV268050CE",
+			FilledQuantity:  7,
+			TransactionType: "SELL",
+			Product:         "NRML",
+			OrderType:       "LIMIT",
+			Price:           decimal.Zero,
+			AveragePrice:    decimal.NewFromFloat(200.14),
+			Status:          "COMPLETE",
+			OrderTimestamp:  time.Now(),
+		}
+		if err := eng.HandleMasterFill(context.Background(), fill); err != nil {
+			t.Fatalf("HandleMasterFill: %v", err)
+		}
+		if len(disp.dispatched) != 1 || disp.dispatched[0].Price != 200.15 || disp.dispatched[0].Quantity != 14 {
+			t.Fatalf("got job = %+v, want Price=200.15 Qty=14", disp.dispatched)
+		}
+	})
+
+	t.Run("explicit master Price is never altered (zero regression for Kite/Dhan)", func(t *testing.T) {
+		res := &mockTickSizeResolver{ticks: map[string]decimal.Decimal{"NSE:IDEA": decimal.NewFromFloat(0.05)}}
+		eng, disp, _ := setupEngine(res, decimal.NewFromInt(1))
+
+		fill := domain.MasterFill{
+			ID:              2001,
+			MasterID:        uuid.New(),
+			Exchange:        "NSE",
+			Tradingsymbol:   "IDEA",
+			FilledQuantity:  10,
+			TransactionType: "BUY",
+			Product:         "CNC",
+			OrderType:       "LIMIT",
+			Price:           decimal.NewFromFloat(12.34),
+			AveragePrice:    decimal.NewFromFloat(12.34),
+			Status:          "COMPLETE",
+			OrderTimestamp:  time.Now(),
+		}
+		if err := eng.HandleMasterFill(context.Background(), fill); err != nil {
+			t.Fatalf("HandleMasterFill: %v", err)
+		}
+		if len(disp.dispatched) != 1 || disp.dispatched[0].Price != 12.34 {
+			t.Fatalf("dispatched price = %v, want 12.34 unchanged", disp.dispatched)
+		}
+		if res.calls != 0 {
+			t.Errorf("expected 0 tick resolver calls when explicit Price is set, got %d", res.calls)
+		}
+	})
+
+	t.Run("MARKET order leaves Price=0 untouched", func(t *testing.T) {
+		res := &mockTickSizeResolver{ticks: map[string]decimal.Decimal{"BFO:SENSEX26N1282100PE": decimal.NewFromFloat(0.05)}}
+		eng, disp, _ := setupEngine(res, decimal.NewFromInt(1))
+
+		fill := domain.MasterFill{
+			ID:              2002,
+			MasterID:        uuid.New(),
+			Exchange:        "BFO",
+			Tradingsymbol:   "SENSEX26N1282100PE",
+			FilledQuantity:  20,
+			TransactionType: "BUY",
+			Product:         "NRML",
+			OrderType:       "MARKET",
+			Price:           decimal.Zero,
+			AveragePrice:    decimal.NewFromFloat(196.66),
+			Status:          "COMPLETE",
+			OrderTimestamp:  time.Now(),
+		}
+		if err := eng.HandleMasterFill(context.Background(), fill); err != nil {
+			t.Fatalf("HandleMasterFill: %v", err)
+		}
+		if len(disp.dispatched) != 1 || disp.dispatched[0].Price != 0 {
+			t.Fatalf("MARKET order price = %v, want 0", disp.dispatched)
+		}
+	})
+
+	t.Run("missing tick_size or resolver error gracefully falls back without dropping trade", func(t *testing.T) {
+		res := &mockTickSizeResolver{err: context.DeadlineExceeded}
+		eng, disp, _ := setupEngine(res, decimal.NewFromInt(1))
+
+		fill := domain.MasterFill{
+			ID:              2003,
+			MasterID:        uuid.New(),
+			Exchange:        "NSE",
+			Tradingsymbol:   "RELIANCE",
+			FilledQuantity:  10,
+			TransactionType: "BUY",
+			Product:         "CNC",
+			OrderType:       "LIMIT",
+			Price:           decimal.Zero,
+			AveragePrice:    decimal.NewFromFloat(196.66),
+			Status:          "COMPLETE",
+			OrderTimestamp:  time.Now(),
+		}
+		if err := eng.HandleMasterFill(context.Background(), fill); err != nil {
+			t.Fatalf("HandleMasterFill: %v", err)
+		}
+		if len(disp.dispatched) != 1 || disp.dispatched[0].Price != 196.66 {
+			t.Fatalf("fallback price = %v, want 196.66", disp.dispatched)
+		}
+	})
+}
 
 type workerCheckingDispatcher struct {
 	mu           sync.Mutex
