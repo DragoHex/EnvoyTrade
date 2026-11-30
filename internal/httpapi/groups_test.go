@@ -3,8 +3,11 @@ package httpapi_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"envoytrade/internal/domain"
@@ -639,5 +642,48 @@ func TestDeleteGroup_InvalidUUID_Returns400(t *testing.T) {
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400; body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestPostGroupFollowers_RegisterErrorLoggedAndBoundedDeadline(t *testing.T) {
+	master := uuid.New()
+	f1 := uuid.New()
+	store := &stubStore{
+		accountRoles: map[uuid.UUID]string{
+			master: "master",
+			f1:     "follower",
+		},
+	}
+	reg := &inspectRegistrar{err: errors.New("dial proxy failed")}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	r := httpapi.NewRouter(
+		store,
+		&stubActionEngine{},
+		httpapi.WithFollowerRegistrar(reg),
+		httpapi.WithLogger(logger),
+	)
+
+	body, _ := json.Marshal([]map[string]any{
+		{"accountId": f1.String(), "cloneFactor": 1.0},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/groups/"+master.String()+"/followers", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body=%s", w.Code, w.Body.String())
+	}
+	if len(reg.calls) != 1 || reg.calls[0] != f1 {
+		t.Fatalf("RegisterFollower calls = %v, want [%v]", reg.calls, f1)
+	}
+	if !reg.hasDeadline[0] {
+		t.Errorf("RegisterFollower context has no deadline, want bounded deadline")
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "follower worker registration failed") || !strings.Contains(logs, "dial proxy failed") {
+		t.Errorf("expected warning log for registration failure, got: %s", logs)
 	}
 }

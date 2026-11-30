@@ -39,6 +39,10 @@ type postActionRequest struct {
 	Type string `json:"type"`
 }
 
+type syncNowProvider interface {
+	SyncNow(ctx context.Context, accountID uuid.UUID) error
+}
+
 func (h *handlers) postAction(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
@@ -56,9 +60,20 @@ func (h *handlers) postAction(w http.ResponseWriter, r *http.Request) {
 	case actionRebalance:
 		h.rebalance(w, r, id)
 	case actionSyncPositions:
+		if h.followerRegistrar != nil {
+			if role, err := h.store.AccountRole(r.Context(), id); err == nil && role == "follower" {
+				h.registerFollower(r.Context(), id)
+			}
+		}
 		if h.syncer != nil {
-			if err := h.syncer.SyncAccountPortfolio(r.Context(), id); err != nil {
-				writeError(w, http.StatusInternalServerError, "sync failed: "+err.Error())
+			var syncErr error
+			if sn, ok := h.syncer.(syncNowProvider); ok {
+				syncErr = sn.SyncNow(r.Context(), id)
+			} else {
+				syncErr = h.syncer.SyncAccountPortfolio(r.Context(), id)
+			}
+			if syncErr != nil {
+				writeError(w, http.StatusInternalServerError, "sync failed: "+syncErr.Error())
 				return
 			}
 		}

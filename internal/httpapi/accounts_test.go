@@ -2,9 +2,11 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -2038,6 +2040,99 @@ func TestSwitchAccountRole_ValidationErrors(t *testing.T) {
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusConflict {
 		t.Errorf("conflict error: status = %d, want 409", w.Code)
+	}
+}
+
+type inspectRegistrar struct {
+	calls       []uuid.UUID
+	ctxErrs     []error
+	hasDeadline []bool
+	err         error
+}
+
+func (r *inspectRegistrar) RegisterFollower(ctx context.Context, followerID uuid.UUID) error {
+	r.calls = append(r.calls, followerID)
+	r.ctxErrs = append(r.ctxErrs, ctx.Err())
+	_, ok := ctx.Deadline()
+	r.hasDeadline = append(r.hasDeadline, ok)
+	return r.err
+}
+
+func (r *inspectRegistrar) UnregisterFollower(uuid.UUID) {}
+
+type cancelingTokenStore struct {
+	*stubStore
+	cancel context.CancelFunc
+}
+
+func (s *cancelingTokenStore) SetAccountAccessToken(ctx context.Context, id uuid.UUID, token string, expiresAt *time.Time, authStatus, authError string) error {
+	err := s.stubStore.SetAccountAccessToken(ctx, id, token, expiresAt, authStatus, authError)
+	if s.cancel != nil {
+		s.cancel()
+	}
+	return err
+}
+
+func TestPatchAccount_RegisterFollower_UsesDetachedContextWithDeadline(t *testing.T) {
+	followerID := uuid.New()
+	reqCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store := &cancelingTokenStore{
+		stubStore: &stubStore{accountRoles: map[uuid.UUID]string{followerID: "follower"}},
+		cancel:    cancel,
+	}
+	registrar := &inspectRegistrar{}
+	r := httpapi.NewRouter(store, &stubActionEngine{}, httpapi.WithFollowerRegistrar(registrar))
+
+	body, _ := json.Marshal(map[string]any{"accessToken": "tok123"})
+	req := httptest.NewRequest(http.MethodPatch, "/api/v1/accounts/"+followerID.String(), bytes.NewReader(body)).WithContext(reqCtx)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	if len(registrar.calls) != 1 || registrar.calls[0] != followerID {
+		t.Fatalf("RegisterFollower calls = %v, want [%v]", registrar.calls, followerID)
+	}
+	if registrar.ctxErrs[0] != nil {
+		t.Errorf("RegisterFollower received canceled ctx err = %v, want nil (should detach client cancel)", registrar.ctxErrs[0])
+	}
+	if !registrar.hasDeadline[0] {
+		t.Errorf("RegisterFollower context has no deadline, want bounded deadline")
+	}
+}
+
+func TestPatchAccount_RegisterFollower_ErrorLoggedDoesNotFailRequest(t *testing.T) {
+	followerID := uuid.New()
+	store := &stubStore{accountRoles: map[uuid.UUID]string{followerID: "follower"}}
+	registrar := &inspectRegistrar{err: errors.New("broker timeout")}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	r := httpapi.NewRouter(
+		store,
+		&stubActionEngine{},
+		httpapi.WithFollowerRegistrar(registrar),
+		httpapi.WithLogger(logger),
+	)
+
+	body, _ := json.Marshal(map[string]any{"accessToken": "tok123"})
+	req := httptest.NewRequest(http.MethodPatch, "/api/v1/accounts/"+followerID.String(), bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (DB update succeeded)", w.Code)
+	}
+	if len(registrar.calls) != 1 {
+		t.Fatalf("RegisterFollower calls = %d, want 1", len(registrar.calls))
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "follower worker registration failed") || !strings.Contains(logs, "broker timeout") {
+		t.Errorf("expected warning log mentioning failure and error, got: %s", logs)
 	}
 }
 

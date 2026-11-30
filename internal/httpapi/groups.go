@@ -496,10 +496,8 @@ func (h *handlers) postGroupFollower(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.followerRegistrar != nil {
-		for _, l := range domainLinks {
-			_ = h.followerRegistrar.RegisterFollower(r.Context(), l.FollowerID)
-		}
+	for _, l := range domainLinks {
+		h.registerFollower(r.Context(), l.FollowerID)
 	}
 	w.WriteHeader(http.StatusCreated)
 }

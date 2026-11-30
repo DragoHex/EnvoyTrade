@@ -482,7 +482,7 @@ func (h *handlers) postAccount(w http.ResponseWriter, r *http.Request) {
 			resp.MaxQtyPerOrder = parsedMaxQty
 		}
 		if h.followerRegistrar != nil {
-			_ = h.followerRegistrar.RegisterFollower(r.Context(), id)
+			h.registerFollower(r.Context(), id)
 		}
 	}
 	writeJSON(w, http.StatusCreated, resp)
@@ -570,8 +570,8 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 				h.brokerEvicter.Evict(id)
 			}
 		} else {
-			if role == "follower" && h.followerRegistrar != nil {
-				_ = h.followerRegistrar.RegisterFollower(r.Context(), id)
+			if role == "follower" {
+				h.registerFollower(r.Context(), id)
 			}
 		}
 		updated = true
@@ -586,9 +586,7 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			resp["active"] = true
-			if h.followerRegistrar != nil {
-				_ = h.followerRegistrar.RegisterFollower(r.Context(), id)
-			}
+			h.registerFollower(r.Context(), id)
 		} else {
 			if h.followerRegistrar != nil {
 				h.followerRegistrar.UnregisterFollower(id)
@@ -672,9 +670,7 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, "failed to attach account to group")
 				return
 			}
-			if h.followerRegistrar != nil {
-				_ = h.followerRegistrar.RegisterFollower(r.Context(), id)
-			}
+			h.registerFollower(r.Context(), id)
 			resp["groupId"] = gDetail.GroupID.String()
 			resp["groupName"] = gDetail.GroupName
 			resp["masterId"] = gDetail.MasterID.String()
@@ -756,8 +752,8 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 		if writePatchStoreError(w, setErr) {
 			return
 		}
-		if role == "follower" && h.followerRegistrar != nil {
-			_ = h.followerRegistrar.RegisterFollower(r.Context(), id)
+		if role == "follower" {
+			h.registerFollower(r.Context(), id)
 		}
 		resp["ip"] = validIP
 		updated = true
@@ -835,8 +831,8 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		role, _ := h.store.AccountRole(r.Context(), id)
-		if role == "follower" && h.followerRegistrar != nil {
-			_ = h.followerRegistrar.RegisterFollower(r.Context(), id)
+		if role == "follower" {
+			h.registerFollower(r.Context(), id)
 		}
 		resp["accessToken"] = "updated"
 		if authStatus == "pending" {
@@ -1087,8 +1083,8 @@ func (h *handlers) switchAccountRole(w http.ResponseWriter, r *http.Request) {
 		if h.tickerMgr != nil {
 			_ = h.tickerMgr.StopMaster(id)
 		}
-		if result.Active && h.followerRegistrar != nil {
-			_ = h.followerRegistrar.RegisterFollower(r.Context(), id)
+		if result.Active {
+			h.registerFollower(r.Context(), id)
 		}
 		if result.HadIP != result.NewIP && h.brokerEvicter != nil {
 			h.brokerEvicter.Evict(id)
@@ -1099,4 +1095,20 @@ func (h *handlers) switchAccountRole(w http.ResponseWriter, r *http.Request) {
 		"status": "ok",
 		"role":   targetRole,
 	})
+}
+
+// registerFollower ensures a follower worker is registered using a bounded context
+// detached from HTTP client cancellation, logging any transient failure rather than
+// discarding it or failing a committed DB mutation.
+func (h *handlers) registerFollower(parent context.Context, followerID uuid.UUID) {
+	if h.followerRegistrar == nil {
+		return
+	}
+	regCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 15*time.Second)
+	defer cancel()
+	if err := h.followerRegistrar.RegisterFollower(regCtx, followerID); err != nil {
+		if h.logger != nil {
+			h.logger.Warn("follower worker registration failed", "follower_id", followerID, "error", err)
+		}
+	}
 }
