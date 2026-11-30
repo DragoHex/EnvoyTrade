@@ -87,3 +87,17 @@ func SizeOrder(masterQty int, ratio decimal.Decimal, lotSize int, maxQty int) (i
 	}
 	return qty, ReasonOK
 }
+
+// SnapToTick rounds a positive price to the nearest multiple of tickSize using
+// decimal arithmetic. Non-positive prices or tick sizes are returned unchanged,
+// and positive sub-half-tick prices are clamped to tickSize so they never collapse to zero.
+func SnapToTick(price, tickSize decimal.Decimal) decimal.Decimal {
+	if price.Sign() <= 0 || tickSize.Sign() <= 0 {
+		return price
+	}
+	snapped := price.Div(tickSize).Round(0).Mul(tickSize)
+	if snapped.Sign() <= 0 {
+		return tickSize
+	}
+	return snapped
+}
