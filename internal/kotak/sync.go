@@ -129,7 +129,7 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 	kPositions, err := api.GetPositions(ctx)
 	if err != nil {
 		// Attempt transparent re-login on auth failure
-		if isAuthError(err) && s.Renewer != nil {
+		if isRenewableError(err) && s.Renewer != nil {
 			if rErr := s.Renewer.RenewAccount(ctx, accountID); rErr == nil {
 				if s.OnTokenRefreshed != nil {
 					_ = s.OnTokenRefreshed(ctx, accountID)
@@ -171,7 +171,7 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 	// 2. Sync Holdings
 	kHoldings, err := api.GetHoldings(ctx)
 	if err != nil {
-		if isAuthError(err) && s.Renewer != nil {
+		if isRenewableError(err) && s.Renewer != nil {
 			if rErr := s.Renewer.RenewAccount(ctx, accountID); rErr == nil {
 				if s.OnTokenRefreshed != nil {
 					_ = s.OnTokenRefreshed(ctx, accountID)
@@ -212,7 +212,7 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 	// 3. Sync Limits & Margins
 	kLimits, err := api.GetLimits(ctx, "ALL", "ALL", "ALL")
 	if err != nil {
-		if isAuthError(err) && s.Renewer != nil {
+		if isRenewableError(err) && s.Renewer != nil {
 			if rErr := s.Renewer.RenewAccount(ctx, accountID); rErr == nil {
 				if s.OnTokenRefreshed != nil {
 					_ = s.OnTokenRefreshed(ctx, accountID)
@@ -266,6 +266,17 @@ func isAuthError(err error) bool {
 		strings.Contains(msg, "unauthorized") ||
 		strings.Contains(msg, "token expired") ||
 		strings.Contains(msg, "invalid token")
+}
+
+func isRenewableError(err error) bool {
+	if isAuthError(err) {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "300015")
 }
 
 func (s *PortfolioSyncer) handleSyncFailure(ctx context.Context, accountID uuid.UUID, err error) {
