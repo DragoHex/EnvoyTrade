@@ -1,6 +1,7 @@
 package domain_test
 
 import (
+	"strconv"
 	"testing"
 
 	"envoytrade/internal/domain"
@@ -176,4 +177,46 @@ func TestSizingReason_String(t *testing.T) {
 			t.Errorf("reason.String() = %q, want %q", got, tc.want)
 		}
 	}
+}
+
+func TestSnapToTick(t *testing.T) {
+	tests := []struct {
+		name     string
+		price    string
+		tickSize string
+		want     string
+	}{
+		// Positive cases (including real Nov 12 failures)
+		{name: "SENSEX avgPrc rounds down to nearest 0.05", price: "196.66", tickSize: "0.05", want: "196.65"},
+		{name: "CRUDEOILM avgPrc rounds up to nearest 0.05", price: "200.14", tickSize: "0.05", want: "200.15"},
+		{name: "already valid tick is a no-op", price: "196.65", tickSize: "0.05", want: "196.65"},
+		{name: "equity 0.01 tick rounds cleanly", price: "100.036", tickSize: "0.01", want: "100.04"},
+		{name: "MCX 0.50 tick rounds to nearest half", price: "2450.3", tickSize: "0.50", want: "2450.5"},
+		{name: "currency 0.0025 tick rounds cleanly", price: "84.1234", tickSize: "0.0025", want: "84.1225"},
+		{name: "half-tick tie rounds away from zero", price: "196.675", tickSize: "0.05", want: "196.70"},
+		// Negative and edge cases
+		{name: "zero tick size leaves price unchanged", price: "196.66", tickSize: "0", want: "196.66"},
+		{name: "negative tick size leaves price unchanged", price: "196.66", tickSize: "-0.05", want: "196.66"},
+		{name: "zero price stays zero", price: "0", tickSize: "0.05", want: "0"},
+		{name: "negative price stays unchanged", price: "-10.12", tickSize: "0.05", want: "-10.12"},
+		{name: "tiny positive sub-half-tick clamps to tickSize instead of zero", price: "0.02", tickSize: "0.05", want: "0.05"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := domain.SnapToTick(ratio(tc.price), ratio(tc.tickSize))
+			want := ratio(tc.want)
+			if !got.Equal(want) {
+				t.Errorf("SnapToTick(%s, %s) = %s, want %s", tc.price, tc.tickSize, got.String(), want.String())
+			}
+		})
+	}
+
+	t.Run("float64 serialization has no IEEE-754 drift", func(t *testing.T) {
+		snapped := domain.SnapToTick(ratio("196.66"), ratio("0.05"))
+		f, _ := snapped.Float64()
+		if got := strconv.FormatFloat(f, 'f', -1, 64); got != "196.65" {
+			t.Errorf("formatted float64 = %q, want %q", got, "196.65")
+		}
+	})
 }
