@@ -474,3 +474,55 @@ func TestCanonicalContract_ToKiteSymbol(t *testing.T) {
 	}
 }
 
+func TestCanonicalContract_KiteNCO_CommodityAliasing(t *testing.T) {
+	tests := []struct {
+		name          string
+		exchange      string
+		tradingsymbol string
+		wantExchange  string
+		wantKotak     string
+		wantDhan      string
+		wantKite      string
+	}{
+		{
+			name:          "Kite NCO Crudeoil Monthly Option without day",
+			exchange:      "NCO",
+			tradingsymbol: "CRUDEOIL26NOV7500PE",
+			wantExchange:  "MCX",
+			wantKotak:     "CRUDEOIL26NOV7500PE", // Without day enriched
+			wantDhan:      "CRUDEOIL-Nov2026-7500-PE",
+			wantKite:      "CRUDEOIL26NOV7500PE",
+		},
+		{
+			name:          "NSE_COMM Crudeoil Future",
+			exchange:      "NSE_COMM",
+			tradingsymbol: "CRUDEOIL26NOVFUT",
+			wantExchange:  "MCX",
+			wantKotak:     "CRUDEOIL26NOVFUT",
+			wantDhan:      "CRUDEOIL-Nov2026-FUT",
+			wantKite:      "CRUDEOIL26NOVFUT",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := instrument.ParseCanonicalContract(tt.exchange, tt.tradingsymbol)
+			if err != nil {
+				t.Fatalf("ParseCanonicalContract failed: %v", err)
+			}
+			if c.Exchange != tt.wantExchange {
+				t.Errorf("Canonical exchange = %q, want %q", c.Exchange, tt.wantExchange)
+			}
+			if got := c.ToKotakSymbol(); got != tt.wantKotak {
+				t.Errorf("ToKotakSymbol = %q, want %q", got, tt.wantKotak)
+			}
+			if got := c.ToDhanSymbol(); got != tt.wantDhan {
+				t.Errorf("ToDhanSymbol = %q, want %q", got, tt.wantDhan)
+			}
+			if got := c.ToKiteSymbol(); got != tt.wantKite {
+				t.Errorf("ToKiteSymbol = %q, want %q", got, tt.wantKite)
+			}
+		})
+	}
+}
+
