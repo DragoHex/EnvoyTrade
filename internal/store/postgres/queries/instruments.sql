@@ -50,6 +50,7 @@ SELECT
     exchange,
     tradingsymbol,
     lot_size,
+    tick_size,
     COALESCE(security_id, '')::text AS security_id,
     COALESCE(exchange_segment, '')::text AS exchange_segment,
     expiry

@@ -510,6 +510,70 @@ func TestUpsertInstrument_RefreshesLotSizeOnConflict(t *testing.T) {
 	}
 }
 
+func TestInstrumentTickSize_PrefersKiteAndNonZero(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	// Seed dhan (0.0000), kotakneo (0.05), and kite (0.50) for the same symbol.
+	for _, ins := range []domain.Instrument{
+		{InstrumentToken: 301, Broker: "dhan", Exchange: "MCX", Tradingsymbol: "GOLD24DECFUT", LotSize: 1, TickSize: decimal.Zero},
+		{InstrumentToken: 302, Broker: "kotakneo", Exchange: "MCX", Tradingsymbol: "GOLD24DECFUT", LotSize: 1, TickSize: decimal.NewFromFloat(0.05)},
+		{InstrumentToken: 303, Broker: "kite", Exchange: "MCX", Tradingsymbol: "GOLD24DECFUT", LotSize: 1, TickSize: decimal.NewFromFloat(0.50)},
+	} {
+		if err := s.UpsertInstrument(ctx, ins); err != nil {
+			t.Fatalf("UpsertInstrument(%s): %v", ins.Broker, err)
+		}
+	}
+
+	got, err := s.InstrumentTickSize(ctx, "MCX", "GOLD24DECFUT")
+	if err != nil {
+		t.Fatalf("InstrumentTickSize: %v", err)
+	}
+	want := decimal.NewFromFloat(0.50)
+	if !got.Equal(want) {
+		t.Fatalf("tick size = %s, want %s (kite preferred)", got.String(), want.String())
+	}
+}
+
+func TestInstrumentTickSize_UnknownOrZeroReturnsErrNotFound(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	if err := s.UpsertInstrument(ctx, domain.Instrument{
+		InstrumentToken: 304, Broker: "dhan", Exchange: "NSE", Tradingsymbol: "INFY",
+		LotSize: 1, TickSize: decimal.Zero,
+	}); err != nil {
+		t.Fatalf("UpsertInstrument: %v", err)
+	}
+
+	if _, err := s.InstrumentTickSize(ctx, "NSE", "INFY"); err != domain.ErrNotFound {
+		t.Fatalf("zero tick err = %v, want domain.ErrNotFound", err)
+	}
+	if _, err := s.InstrumentTickSize(ctx, "NFO", "DOESNOTEXIST"); err != domain.ErrNotFound {
+		t.Fatalf("missing symbol err = %v, want domain.ErrNotFound", err)
+	}
+}
+
+func TestInstrumentTickSize_AliasesAndCaseInsensitive(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	if err := s.UpsertInstrument(ctx, domain.Instrument{
+		InstrumentToken: 305, Broker: "kite", Exchange: "BFO", Tradingsymbol: "SENSEX26N1282100PE",
+		LotSize: 20, TickSize: decimal.NewFromFloat(0.05),
+	}); err != nil {
+		t.Fatalf("UpsertInstrument: %v", err)
+	}
+
+	got, err := s.InstrumentTickSize(ctx, "BSE", "sensex26n1282100pe")
+	if err != nil {
+		t.Fatalf("InstrumentTickSize(BSE alias): %v", err)
+	}
+	if !got.Equal(decimal.NewFromFloat(0.05)) {
+		t.Fatalf("tick size = %s, want 0.05", got.String())
+	}
+}
+
 func TestAccountByBrokerUserID_ReturnsSeededAccount(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

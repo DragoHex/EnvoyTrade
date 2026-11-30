@@ -18,6 +18,7 @@ SELECT
     exchange,
     tradingsymbol,
     lot_size,
+    tick_size,
     COALESCE(security_id, '')::text AS security_id,
     COALESCE(exchange_segment, '')::text AS exchange_segment,
     expiry
@@ -41,6 +42,7 @@ type ActiveFOInstrumentsForCacheRow struct {
 	Exchange        string
 	Tradingsymbol   string
 	LotSize         int32
+	TickSize        decimal.Decimal
 	SecurityID      string
 	ExchangeSegment string
 	Expiry          pgtype.Date
@@ -60,6 +62,7 @@ func (q *Queries) ActiveFOInstrumentsForCache(ctx context.Context) ([]ActiveFOIn
 			&i.Exchange,
 			&i.Tradingsymbol,
 			&i.LotSize,
+			&i.TickSize,
 			&i.SecurityID,
 			&i.ExchangeSegment,
 			&i.Expiry,

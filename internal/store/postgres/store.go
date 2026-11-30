@@ -1002,6 +1002,7 @@ func (s *Store) ActiveFOInstrumentsForCache(ctx context.Context) ([]domain.Instr
 			Exchange:        r.Exchange,
 			Tradingsymbol:   r.Tradingsymbol,
 			LotSize:         int(r.LotSize),
+			TickSize:        r.TickSize,
 			SecurityID:      r.SecurityID,
 			ExchangeSegment: r.ExchangeSegment,
 			Expiry:          exp,
@@ -1187,6 +1188,36 @@ func (s *Store) InstrumentLotSize(ctx context.Context, exchange, tradingsymbol s
 		return 0, domain.ErrNotFound
 	}
 	return int(lotSize), err
+}
+
+// InstrumentTickSize resolves the authoritative tick size (> 0) for an
+// (exchange, tradingsymbol) pair, preferring Kite rows which carry exact
+// exchange tick sizes over brokers that omit or hardcode tick_size.
+func (s *Store) InstrumentTickSize(ctx context.Context, exchange, tradingsymbol string) (decimal.Decimal, error) {
+	const query = `
+SELECT tick_size
+FROM instruments
+WHERE (
+    exchange = $1
+    OR ($1 = 'NFO' AND exchange = 'NSE' AND (segment IN ('D', 'NFO', 'NSE_FNO') OR exchange_segment = 'NSE_FNO'))
+    OR ($1 = 'NSE' AND exchange = 'NFO')
+    OR ($1 = 'BFO' AND exchange = 'BSE' AND (segment IN ('D', 'BFO', 'BSE_FNO') OR exchange_segment = 'BSE_FNO'))
+    OR ($1 = 'BSE' AND exchange = 'BFO')
+)
+  AND (tradingsymbol = $2 OR UPPER(tradingsymbol) = UPPER($2))
+  AND tick_size > 0
+ORDER BY
+    CASE WHEN broker = 'kite' THEN 0 ELSE 1 END,
+    CASE WHEN expiry >= CURRENT_DATE THEN 0 ELSE 1 END,
+    expiry ASC NULLS LAST
+LIMIT 1;`
+
+	var tickSize decimal.Decimal
+	err := s.pool.QueryRow(ctx, query, exchange, tradingsymbol).Scan(&tickSize)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return decimal.Zero, domain.ErrNotFound
+	}
+	return tickSize, err
 }
 
 // InstrumentSecurityID resolves native (security_id, exchange_segment, lot_size) for an
