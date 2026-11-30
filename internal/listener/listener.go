@@ -86,7 +86,16 @@ func (c *MasterFillConsumer) Handle(ctx context.Context, fill domain.MasterFill)
 // logged, not fatal — Run keeps consuming the next one.
 func (c *MasterFillConsumer) Run(ctx context.Context, consumer queue.Consumer[domain.MasterFill]) error {
 	return consumer.Consume(ctx, func(ctx context.Context, fill domain.MasterFill) error {
-		return c.Handle(ctx, fill)
+		err := c.Handle(ctx, fill)
+		if err != nil {
+			c.log().Error("listener: handle master fill failed",
+				"fill_id", fill.ID,
+				"master_id", fill.MasterID,
+				"symbol", fill.Tradingsymbol,
+				"error", err,
+			)
+		}
+		return err
 	})
 }
 
