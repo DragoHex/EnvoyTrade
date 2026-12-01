@@ -20,6 +20,7 @@ type fakeRebalanceStore struct {
 	lotSizes       map[string]int // "EXCHANGE:SYMBOL" -> lotSize
 	accounts       map[uuid.UUID]domain.Account
 	insertedOrders []domain.FollowerOrder
+	insertErr      error
 	placedOrders   map[int64]string
 	failedOrders   map[int64]string
 	imbalances     map[uuid.UUID]bool
@@ -34,6 +35,9 @@ func (s *fakeRebalanceStore) SetGroupImbalance(ctx context.Context, groupID uuid
 }
 
 func (s *fakeRebalanceStore) InsertFollowerOrder(ctx context.Context, o domain.FollowerOrder) (int64, error) {
+	if s.insertErr != nil {
+		return 0, s.insertErr
+	}
 	s.insertedOrders = append(s.insertedOrders, o)
 	return int64(len(s.insertedOrders)), nil
 }
@@ -1467,6 +1471,82 @@ func TestRebalanceGroup_PreservesImbalance_WhenTargetFollowerErrors(t *testing.T
 	// Imbalance must remain true because rebalance failed
 	if !store.imbalances[gID] {
 		t.Errorf("expected store.imbalances[%s] to remain true when order placement fails, got false", gID)
+	}
+}
+
+func TestRebalanceAccount_MultiSymbol_GeneratesDistinctTags(t *testing.T) {
+	masterID := uuid.New()
+	fID := uuid.New()
+	cloneFactor := decimal.NewFromFloat(1.0)
+
+	store := &fakeRebalanceStore{
+		roles: map[uuid.UUID]string{masterID: "master", fID: "follower"},
+		accounts: map[uuid.UUID]domain.Account{
+			fID: {ID: fID, Role: "follower", CloneFactor: &cloneFactor, Enabled: true, MasterID: &masterID},
+		},
+		lotSizes: map[string]int{"NSE:RELIANCE": 1, "NFO:NIFTY26OCTFUT": 75},
+	}
+	bMaster := &fake.Broker{
+		Positions: []broker.Position{
+			{Exchange: "NSE", Tradingsymbol: "RELIANCE", Product: "CNC", Quantity: 10},
+			{Exchange: "NFO", Tradingsymbol: "NIFTY26OCTFUT", Product: "NRML", Quantity: 75},
+		},
+	}
+	bFollower := &fake.Broker{OrderID: "ORD-1"}
+	svc := rebalance.NewService(store, &fakeResolver{
+		brokers: map[uuid.UUID]broker.Broker{masterID: bMaster, fID: bFollower},
+	}, nil, nil)
+
+	res, err := svc.RebalanceAccount(context.Background(), fID)
+	if err != nil {
+		t.Fatalf("RebalanceAccount: %v", err)
+	}
+	if res.OrdersPlaced != 2 || len(store.insertedOrders) != 2 {
+		t.Fatalf("expected 2 orders placed, got %d", res.OrdersPlaced)
+	}
+	t0, t1 := store.insertedOrders[0].IdempotencyTag, store.insertedOrders[1].IdempotencyTag
+	if t0 == t1 {
+		t.Fatalf("expected distinct IdempotencyTags for multi-symbol rebalance, both were %q", t0)
+	}
+	for _, tag := range []string{t0, t1} {
+		if len(tag) > 20 {
+			t.Errorf("tag %q exceeds 20 chars", tag)
+		}
+		for _, r := range tag {
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+				t.Errorf("tag %q has non-alphanumeric char %q", tag, r)
+			}
+		}
+	}
+}
+
+func TestRebalanceAccount_DuplicateTag_SkipsPlaceOrder(t *testing.T) {
+	masterID := uuid.New()
+	fID := uuid.New()
+	cloneFactor := decimal.NewFromFloat(1.0)
+
+	store := &fakeRebalanceStore{
+		roles: map[uuid.UUID]string{masterID: "master", fID: "follower"},
+		accounts: map[uuid.UUID]domain.Account{
+			fID: {ID: fID, Role: "follower", CloneFactor: &cloneFactor, Enabled: true, MasterID: &masterID},
+		},
+		lotSizes:  map[string]int{"NSE:RELIANCE": 1},
+		insertErr: domain.ErrDuplicate,
+	}
+	bMaster := &fake.Broker{
+		Positions: []broker.Position{{Exchange: "NSE", Tradingsymbol: "RELIANCE", Product: "CNC", Quantity: 10}},
+	}
+	bFollower := &fake.Broker{OrderID: "ORD-DUP"}
+	svc := rebalance.NewService(store, &fakeResolver{
+		brokers: map[uuid.UUID]broker.Broker{masterID: bMaster, fID: bFollower},
+	}, nil, nil)
+
+	res, err := svc.RebalanceAccount(context.Background(), fID)
+	if err != nil {
+		t.Fatalf("RebalanceAccount: %v", err)
+	}
+	if len(bFollower.Calls) != 0 || res.OrdersPlaced != 0 {
+		t.Errorf("expected PlaceOrder to be skipped on ErrDuplicate, got %d calls", len(bFollower.Calls))
 	}
 }
 
