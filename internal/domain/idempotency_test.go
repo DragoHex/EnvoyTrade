@@ -52,3 +52,25 @@ func TestIdempotencyTag_AlphanumericOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestNewOrderTag_ValidAndUnique(t *testing.T) {
+	seen := make(map[string]struct{}, 1000)
+	for _, prefix := range []string{"rb", domain.SquareOffTagPrefix} {
+		for i := 0; i < 500; i++ {
+			tag := domain.NewOrderTag(prefix)
+			if len(tag) != 20 {
+				t.Fatalf("tag %q has length %d, want 20", tag, len(tag))
+			}
+			for _, r := range tag {
+				isAlphaNum := (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z')
+				if !isAlphaNum {
+					t.Fatalf("tag %q contains non-alphanumeric/lowercase rune %q", tag, r)
+				}
+			}
+			if _, dup := seen[tag]; dup {
+				t.Fatalf("duplicate tag generated: %q", tag)
+			}
+			seen[tag] = struct{}{}
+		}
+	}
+}

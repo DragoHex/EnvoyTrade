@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
-	"time"
 
 	"envoytrade/internal/broker"
 	"envoytrade/internal/domain"
@@ -173,19 +172,7 @@ func (s *Service) SquareOffAccount(ctx context.Context, accountID uuid.UUID, sym
 			side = "BUY"
 		}
 		qty := abs(p.Quantity)
-		rolePrefix := "a"
-		if len(role) > 0 {
-			rolePrefix = strings.ToLower(role[:1])
-		}
-		shortID := strings.ReplaceAll(accountID.String(), "-", "")
-		if len(shortID) > 4 {
-			shortID = shortID[:4]
-		}
-		ts := time.Now().Unix() % 10000000
-		tag := fmt.Sprintf("sqoff-%s-%s-%07d", rolePrefix, shortID, ts)
-		if len(tag) > 20 {
-			tag = tag[:20]
-		}
+		tag := domain.NewOrderTag(domain.SquareOffTagPrefix)
 
 		var followerOrderID int64
 		if role == "follower" {
@@ -201,7 +188,11 @@ func (s *Service) SquareOffAccount(ctx context.Context, accountID uuid.UUID, sym
 				TransactionType: side,
 				OrderType:       "MARKET",
 			})
-			if insErr != nil && !errors.Is(insErr, domain.ErrDuplicate) {
+			if errors.Is(insErr, domain.ErrDuplicate) {
+				s.log().Warn("squareoff: duplicate idempotency tag, skipping order placement", "follower_id", accountID, "symbol", p.Tradingsymbol, "tag", tag)
+				continue
+			}
+			if insErr != nil {
 				s.log().Warn("squareoff: failed to pre-insert follower order", "follower_id", accountID, "error", insErr)
 			}
 		}

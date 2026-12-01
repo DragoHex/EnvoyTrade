@@ -20,6 +20,7 @@ type fakeSquareOffStore struct {
 	groupDetail    map[uuid.UUID]domain.GroupDetail
 	accounts       map[uuid.UUID]domain.Account
 	insertedOrders []domain.FollowerOrder
+	insertErr      error
 	placedOrders   map[int64]string
 	failedOrders   map[int64]string
 	imbalances     map[uuid.UUID]bool
@@ -28,6 +29,9 @@ type fakeSquareOffStore struct {
 func (s *fakeSquareOffStore) InsertFollowerOrder(ctx context.Context, o domain.FollowerOrder) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.insertErr != nil {
+		return 0, s.insertErr
+	}
 	s.insertedOrders = append(s.insertedOrders, o)
 	return int64(len(s.insertedOrders)), nil
 }
@@ -596,6 +600,74 @@ func TestSquareOffGroup_ClearsImbalance_WhenFullGroupSquareOffSucceeds(t *testin
 	}
 	if store.imbalances[groupID] {
 		t.Errorf("expected store.imbalances[%s] to be false after full group square off, got true", groupID)
+	}
+}
+
+func TestSquareOffAccount_MultiSymbol_GeneratesDistinctTags(t *testing.T) {
+	followerID := uuid.New()
+	store := &fakeSquareOffStore{
+		roles: map[uuid.UUID]string{followerID: "follower"},
+		accounts: map[uuid.UUID]domain.Account{
+			followerID: {ID: followerID, Role: "follower", Enabled: true},
+		},
+	}
+	bFollower := &fake.Broker{
+		OrderID: "ORD-SQ-1",
+		Positions: []broker.Position{
+			{Exchange: "NSE", Tradingsymbol: "RELIANCE", Product: "CNC", Quantity: 10},
+			{Exchange: "NFO", Tradingsymbol: "NIFTY26OCTFUT", Product: "NRML", Quantity: -75},
+		},
+	}
+	svc := squareoff.NewService(store, &fakeResolver{
+		brokers: map[uuid.UUID]*fake.Broker{followerID: bFollower},
+	}, nil, nil)
+
+	res, err := svc.SquareOffAccount(context.Background(), followerID, nil)
+	if err != nil {
+		t.Fatalf("SquareOffAccount: %v", err)
+	}
+	if res.PositionsSquaredOff != 2 || len(store.insertedOrders) != 2 {
+		t.Fatalf("expected 2 orders, got %d", res.PositionsSquaredOff)
+	}
+	t0, t1 := store.insertedOrders[0].IdempotencyTag, store.insertedOrders[1].IdempotencyTag
+	if t0 == t1 {
+		t.Fatalf("expected distinct IdempotencyTags for multi-symbol square-off, both were %q", t0)
+	}
+	for _, tag := range []string{t0, t1} {
+		if len(tag) > 20 {
+			t.Errorf("tag %q exceeds 20 chars", tag)
+		}
+		for _, r := range tag {
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+				t.Errorf("tag %q has non-alphanumeric char %q", tag, r)
+			}
+		}
+	}
+}
+
+func TestSquareOffAccount_DuplicateTag_SkipsPlaceOrder(t *testing.T) {
+	followerID := uuid.New()
+	store := &fakeSquareOffStore{
+		roles: map[uuid.UUID]string{followerID: "follower"},
+		accounts: map[uuid.UUID]domain.Account{
+			followerID: {ID: followerID, Role: "follower", Enabled: true},
+		},
+		insertErr: domain.ErrDuplicate,
+	}
+	bFollower := &fake.Broker{
+		OrderID:   "ORD-SQ-DUP",
+		Positions: []broker.Position{{Exchange: "NSE", Tradingsymbol: "RELIANCE", Product: "CNC", Quantity: 10}},
+	}
+	svc := squareoff.NewService(store, &fakeResolver{
+		brokers: map[uuid.UUID]*fake.Broker{followerID: bFollower},
+	}, nil, nil)
+
+	res, err := svc.SquareOffAccount(context.Background(), followerID, nil)
+	if err != nil {
+		t.Fatalf("SquareOffAccount: %v", err)
+	}
+	if len(bFollower.Calls) != 0 || res.PositionsSquaredOff != 0 {
+		t.Errorf("expected PlaceOrder to be skipped on ErrDuplicate, got %d calls", len(bFollower.Calls))
 	}
 }
 

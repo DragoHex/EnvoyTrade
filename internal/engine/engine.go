@@ -258,7 +258,7 @@ func (e *Engine) HandleMasterFill(ctx context.Context, fill domain.MasterFill) e
 		return nil
 	}
 
-	if strings.HasPrefix(fill.Tag, "sqoff") {
+	if strings.HasPrefix(fill.Tag, domain.SquareOffTagPrefix) {
 		e.log().Info("engine: skipping fan-out for square-off master fill",
 			"master_id", fill.MasterID,
 			"broker_order_id", fill.BrokerOrderID,

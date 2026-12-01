@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
-	"time"
 
 	"envoytrade/internal/broker"
 	"envoytrade/internal/domain"
@@ -426,15 +425,7 @@ func (s *Service) RebalanceAccount(ctx context.Context, followerID uuid.UUID) (d
 			continue
 		}
 
-		shortID := strings.ReplaceAll(followerID.String(), "-", "")
-		if len(shortID) > 4 {
-			shortID = shortID[:4]
-		}
-		ts := time.Now().Unix() % 10000000
-		tag := fmt.Sprintf("rebal-f-%s-%07d", shortID, ts)
-		if len(tag) > 20 {
-			tag = tag[:20]
-		}
+		tag := domain.NewOrderTag("rb")
 
 		followerOrderID, insErr := s.store.InsertFollowerOrder(ctx, domain.FollowerOrder{
 			FollowerID:      followerID,
@@ -447,7 +438,11 @@ func (s *Service) RebalanceAccount(ctx context.Context, followerID uuid.UUID) (d
 			TransactionType: symDrift.Action,
 			OrderType:       "MARKET",
 		})
-		if insErr != nil && !errors.Is(insErr, domain.ErrDuplicate) {
+		if errors.Is(insErr, domain.ErrDuplicate) {
+			s.log().Warn("rebalance: duplicate idempotency tag, skipping order placement", "follower_id", followerID, "symbol", symDrift.Tradingsymbol, "tag", tag)
+			continue
+		}
+		if insErr != nil {
 			s.log().Warn("rebalance: failed to pre-insert follower order", "follower_id", followerID, "error", insErr)
 		}
 
