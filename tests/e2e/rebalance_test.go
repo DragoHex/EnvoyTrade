@@ -3,8 +3,11 @@
 package e2e
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"testing"
 	"time"
@@ -444,6 +447,224 @@ func TestE2E_Rebalance(t *testing.T) {
 
 		// Cleanup master position
 		_, _, _ = h.EnvoyAPI(http.MethodPost, fmt.Sprintf("/api/v1/accounts/%s/positions/square-off", Master01ID), map[string]any{})
+	})
+}
+
+func TestE2E_Rebalance_Extended(t *testing.T) {
+	h := NewHarness(t)
+
+	if err := h.AdminSDK.SetExecutionMode("instant"); err != nil {
+		t.Fatalf("set execution mode: %v", err)
+	}
+
+	t.Run("ShortAndFlip_Rebalance", func(t *testing.T) {
+		mCli1 := h.MasterClient("master01")
+		fCliA := h.FollowerClient("follow01a")
+
+		_, _, _ = h.EnvoyAPI(http.MethodPost, fmt.Sprintf("/api/v1/groups/%s/positions/square-off", Group01ID), map[string]any{})
+		time.Sleep(150 * time.Millisecond)
+
+		// Master sells -75 NIFTY26OCTFUT
+		_, err := mCli1.PlaceOrder("regular", sdk.OrderParams{
+			Exchange:        "NFO",
+			Tradingsymbol:   "NIFTY26OCTFUT",
+			TransactionType: "SELL",
+			OrderType:       "MARKET",
+			Quantity:        75,
+			Product:         "NRML",
+		})
+		if err != nil {
+			t.Fatalf("place master short order: %v", err)
+		}
+		// Wait for copy-trade fan-out to bring follower 01A to -75 before flipping
+		deadline := time.Now().Add(5 * time.Second)
+		var synced bool
+		for time.Now().Before(deadline) {
+			fPosCheck, _ := fCliA.GetPositions()
+			for _, p := range fPosCheck.Net {
+				if p.Tradingsymbol == "NIFTY26OCTFUT" && p.Quantity == -75 {
+					synced = true
+					break
+				}
+			}
+			if synced {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !synced {
+			t.Fatalf("timed out waiting for follower 01A to sync master short -75")
+		}
+
+		// Flip follower 01A from -75 to +75 directly on broker (BUY 150) -> drift is -150
+		_, err = fCliA.PlaceOrder("regular", sdk.OrderParams{
+			Exchange:        "NFO",
+			Tradingsymbol:   "NIFTY26OCTFUT",
+			TransactionType: "BUY",
+			OrderType:       "MARKET",
+			Quantity:        150,
+			Product:         "NRML",
+		})
+		if err != nil {
+			t.Fatalf("flip follower position: %v", err)
+		}
+
+		rebalResp, rebalBody, err := h.EnvoyAPI(http.MethodPost, fmt.Sprintf("/api/v1/groups/%s/positions/rebalance", Group01ID), map[string]any{
+			"follower_ids": []string{Follow01AID},
+		})
+		if err != nil || rebalResp.StatusCode != http.StatusOK {
+			t.Fatalf("rebalance short flip failed: status=%d, body=%s, err=%v", rebalResp.StatusCode, string(rebalBody), err)
+		}
+
+		time.Sleep(100 * time.Millisecond)
+		fPos, err := fCliA.GetPositions()
+		if err != nil {
+			t.Fatalf("get follower positions: %v", err)
+		}
+		var gotQty int
+		for _, p := range fPos.Net {
+			if p.Tradingsymbol == "NIFTY26OCTFUT" {
+				gotQty = p.Quantity
+			}
+		}
+		if gotQty != -75 {
+			t.Errorf("expected follower 01A NIFTY26OCTFUT to flip back to -75, got %d", gotQty)
+		}
+
+		_, _, _ = h.EnvoyAPI(http.MethodPost, fmt.Sprintf("/api/v1/groups/%s/positions/square-off", Group01ID), map[string]any{})
+		time.Sleep(100 * time.Millisecond)
+	})
+
+	t.Run("MultiSymbol_SameSecond_Rebalance_PersistsAllOrders", func(t *testing.T) {
+		fCliA := h.FollowerClient("follow01a")
+
+		_, _, _ = h.EnvoyAPI(http.MethodPost, fmt.Sprintf("/api/v1/groups/%s/positions/square-off", Group01ID), map[string]any{})
+		time.Sleep(100 * time.Millisecond)
+
+		var beforeCount int
+		_ = h.DB.QueryRow(context.Background(), `
+			SELECT COUNT(*) FROM follower_orders WHERE follower_id = $1 AND origin = 'rebalance'
+		`, Follow01AID).Scan(&beforeCount)
+
+		// Create 2 rogue positions on follow01a
+		for _, op := range []sdk.OrderParams{
+			{Exchange: "NSE", Tradingsymbol: "RELIANCE", TransactionType: "BUY", OrderType: "MARKET", Quantity: 10, Product: "CNC"},
+			{Exchange: "NFO", Tradingsymbol: "NIFTY26OCTFUT", TransactionType: "BUY", OrderType: "MARKET", Quantity: 75, Product: "NRML"},
+		} {
+			if _, err := fCliA.PlaceOrder("regular", op); err != nil {
+				t.Fatalf("place rogue order %s: %v", op.Tradingsymbol, err)
+			}
+		}
+
+		rebalResp, rebalBody, err := h.EnvoyAPI(http.MethodPost, fmt.Sprintf("/api/v1/accounts/%s/positions/rebalance", Follow01AID), nil)
+		if err != nil || rebalResp.StatusCode != http.StatusOK {
+			t.Fatalf("rebalance failed: status=%d, body=%s, err=%v", rebalResp.StatusCode, string(rebalBody), err)
+		}
+
+		var afterCount int
+		if err := h.DB.QueryRow(context.Background(), `
+			SELECT COUNT(*) FROM follower_orders WHERE follower_id = $1 AND origin = 'rebalance' AND broker_order_id IS NOT NULL AND placed_qty > 0
+		`, Follow01AID).Scan(&afterCount); err != nil {
+			t.Fatalf("query follower_orders: %v", err)
+		}
+		if afterCount-beforeCount != 2 {
+			t.Errorf("expected 2 new placed rebalance rows in follower_orders, got %d", afterCount-beforeCount)
+		}
+	})
+
+	t.Run("PendingOpenOrders_CancelledBeforeRebalance", func(t *testing.T) {
+		fCliA := h.FollowerClient("follow01a")
+
+		_, _, _ = h.EnvoyAPI(http.MethodPost, fmt.Sprintf("/api/v1/groups/%s/positions/square-off", Group01ID), map[string]any{})
+		time.Sleep(100 * time.Millisecond)
+
+		// Create rogue filled RELIANCE position while instant
+		if _, err := fCliA.PlaceOrder("regular", sdk.OrderParams{
+			Exchange: "NSE", Tradingsymbol: "RELIANCE", TransactionType: "BUY", OrderType: "MARKET", Quantity: 5, Product: "CNC",
+		}); err != nil {
+			t.Fatalf("place filled rogue order: %v", err)
+		}
+
+		// Switch to manual mode and place an open LIMIT order on RELIANCE
+		if err := h.AdminSDK.SetExecutionMode("manual"); err != nil {
+			t.Fatalf("set manual mode: %v", err)
+		}
+		defer func() { _ = h.AdminSDK.SetExecutionMode("instant") }()
+
+		openResp, err := fCliA.PlaceOrder("regular", sdk.OrderParams{
+			Exchange: "NSE", Tradingsymbol: "RELIANCE", TransactionType: "BUY", OrderType: "LIMIT", Quantity: 5, Price: 2300, Product: "CNC",
+		})
+		if err != nil {
+			t.Fatalf("place open limit order: %v", err)
+		}
+
+		rebalResp, rebalBody, err := h.EnvoyAPI(http.MethodPost, fmt.Sprintf("/api/v1/accounts/%s/positions/rebalance", Follow01AID), nil)
+		if err != nil || rebalResp.StatusCode != http.StatusOK {
+			t.Fatalf("rebalance failed: status=%d, body=%s, err=%v", rebalResp.StatusCode, string(rebalBody), err)
+		}
+
+		var res domain.RebalanceResult
+		if err := json.Unmarshal(rebalBody, &res); err != nil {
+			t.Fatalf("unmarshal rebalance result: %v", err)
+		}
+		if res.CancelledOrders < 1 {
+			t.Errorf("expected cancelled_orders >= 1, got %d", res.CancelledOrders)
+		}
+
+		orders, err := fCliA.GetOrders()
+		if err != nil {
+			t.Fatalf("get orders: %v", err)
+		}
+		var foundCancelled bool
+		for _, o := range orders {
+			if o.OrderID == openResp.OrderID && o.Status == "CANCELLED" {
+				foundCancelled = true
+			}
+		}
+		if !foundCancelled {
+			t.Errorf("expected open limit order %s to be CANCELLED", openResp.OrderID)
+		}
+
+		_ = h.AdminSDK.SetExecutionMode("instant")
+		_, _, _ = h.EnvoyAPI(http.MethodPost, fmt.Sprintf("/api/v1/groups/%s/positions/square-off", Group01ID), map[string]any{})
+	})
+
+	t.Run("Validation_And_ErrorHandling", func(t *testing.T) {
+		badUUID := "not-a-uuid"
+		missingUUID := "99999999-9999-9999-9999-999999999999"
+
+		for _, tc := range []struct {
+			method string
+			path   string
+			raw    string
+			want   int
+		}{
+			{http.MethodGet, "/api/v1/groups/" + badUUID + "/positions/rebalance/diff", "", http.StatusBadRequest},
+			{http.MethodPost, "/api/v1/groups/" + badUUID + "/positions/rebalance", "{}", http.StatusBadRequest},
+			{http.MethodGet, "/api/v1/accounts/" + badUUID + "/positions/rebalance/diff", "", http.StatusBadRequest},
+			{http.MethodPost, "/api/v1/accounts/" + badUUID + "/positions/rebalance", "", http.StatusBadRequest},
+			{http.MethodPost, "/api/v1/groups/" + Group01ID + "/positions/rebalance", "{bad-json", http.StatusBadRequest},
+			{http.MethodGet, "/api/v1/groups/" + missingUUID + "/positions/rebalance/diff", "", http.StatusNotFound},
+			{http.MethodGet, "/api/v1/accounts/" + Master01ID + "/positions/rebalance/diff", "", http.StatusNotFound},
+			{http.MethodPost, "/api/v1/accounts/" + Master01ID + "/positions/rebalance", "", http.StatusNotFound},
+		} {
+			var body io.Reader
+			if tc.raw != "" {
+				body = bytes.NewBufferString(tc.raw)
+			}
+			req, _ := http.NewRequest(tc.method, h.EnvoyURL+tc.path, body)
+			if tc.raw != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			resp, err := h.HTTPClient.Do(req)
+			if err != nil {
+				t.Fatalf("%s %s failed: %v", tc.method, tc.path, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Errorf("%s %s: expected %d, got %d", tc.method, tc.path, tc.want, resp.StatusCode)
+			}
+		}
 	})
 }
 
