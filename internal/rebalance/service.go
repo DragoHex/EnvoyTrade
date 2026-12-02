@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
+	"golang.org/x/sync/errgroup"
 )
 
 // Store declares persistence dependencies needed by Rebalance service (PLAN.md §1 seam rule).
@@ -124,6 +125,11 @@ func (s *Service) getPositionsWithRetry(ctx context.Context, b broker.Broker, ac
 	return positions, b, err
 }
 
+type posKey struct {
+	exchange string
+	symbol   string
+}
+
 // ComputeAccountDiff calculates position drift for one follower relative to its master.
 func (s *Service) ComputeAccountDiff(ctx context.Context, followerID uuid.UUID) (domain.FollowerDrift, error) {
 	accs, err := s.store.Accounts(ctx, []uuid.UUID{followerID})
@@ -139,25 +145,54 @@ func (s *Service) ComputeAccountDiff(ctx context.Context, followerID uuid.UUID) 
 	}
 
 	masterID := *followerAcc.MasterID
-	bMaster, err := s.resolver.ResolveBroker(ctx, masterID)
-	if err != nil {
-		return domain.FollowerDrift{}, wrapBrokerError("resolve master broker", err)
-	}
-	bFollower, err := s.resolver.ResolveBroker(ctx, followerID)
-	if err != nil {
-		return domain.FollowerDrift{}, wrapBrokerError("resolve follower broker", err)
+	var (
+		masterPositions   []broker.Position
+		followerPositions []broker.Position
+		masterErr         error
+	)
+
+	g, gCtx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		bMaster, err := s.resolver.ResolveBroker(gCtx, masterID)
+		if err != nil {
+			wrapped := wrapBrokerError("resolve master broker", err)
+			if !errors.Is(err, context.Canceled) {
+				masterErr = wrapped
+			}
+			return wrapped
+		}
+		pos, _, err := s.getPositionsWithRetry(gCtx, bMaster, masterID)
+		if err != nil {
+			wrapped := wrapBrokerError("fetch master positions", err)
+			if !errors.Is(err, context.Canceled) {
+				masterErr = wrapped
+			}
+			return wrapped
+		}
+		masterPositions = pos
+		return nil
+	})
+	g.Go(func() error {
+		bFollower, err := s.resolver.ResolveBroker(gCtx, followerID)
+		if err != nil {
+			return wrapBrokerError("resolve follower broker", err)
+		}
+		pos, _, err := s.getPositionsWithRetry(gCtx, bFollower, followerID)
+		if err != nil {
+			return wrapBrokerError("fetch follower positions", err)
+		}
+		followerPositions = pos
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		if masterErr != nil {
+			return domain.FollowerDrift{}, masterErr
+		}
+		return domain.FollowerDrift{}, err
 	}
 
-	masterPositions, _, err := s.getPositionsWithRetry(ctx, bMaster, masterID)
-	if err != nil {
-		return domain.FollowerDrift{}, wrapBrokerError("fetch master positions", err)
-	}
-	followerPositions, _, err := s.getPositionsWithRetry(ctx, bFollower, followerID)
-	if err != nil {
-		return domain.FollowerDrift{}, wrapBrokerError("fetch follower positions", err)
-	}
-
-	return s.calculateFollowerDrift(ctx, followerAcc, masterPositions, followerPositions)
+	lotSizes := s.fetchLotSizes(ctx, masterPositions, followerPositions)
+	return s.calculateFollowerDrift(followerAcc, masterPositions, followerPositions, lotSizes), nil
 }
 
 // ComputeGroupDiff computes position drifts for all followers in a group.
@@ -168,29 +203,91 @@ func (s *Service) ComputeGroupDiff(ctx context.Context, groupID uuid.UUID) (doma
 	}
 
 	masterID := groupDetail.MasterID
-	bMaster, err := s.resolver.ResolveBroker(ctx, masterID)
-	if err != nil {
-		return domain.GroupRebalanceDiff{}, wrapBrokerError("resolve master broker", err)
-	}
-
-	masterPositions, _, err := s.getPositionsWithRetry(ctx, bMaster, masterID)
-	if err != nil {
-		return domain.GroupRebalanceDiff{}, wrapBrokerError("fetch master positions", err)
-	}
-
 	followerIDs := make([]uuid.UUID, 0, len(groupDetail.Followers))
 	for _, f := range groupDetail.Followers {
 		followerIDs = append(followerIDs, f.AccountID)
 	}
 
-	accs, err := s.store.Accounts(ctx, followerIDs)
-	if err != nil {
-		return domain.GroupRebalanceDiff{}, fmt.Errorf("load follower accounts: %w", err)
+	var (
+		masterPositions   []broker.Position
+		masterErr         error
+		accs              []domain.Account
+		followerPositions = make([][]broker.Position, len(groupDetail.Followers))
+	)
+
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(16)
+
+	g.Go(func() error {
+		bMaster, err := s.resolver.ResolveBroker(gCtx, masterID)
+		if err != nil {
+			wrapped := wrapBrokerError("resolve master broker", err)
+			if !errors.Is(err, context.Canceled) {
+				masterErr = wrapped
+			}
+			return wrapped
+		}
+		pos, _, err := s.getPositionsWithRetry(gCtx, bMaster, masterID)
+		if err != nil {
+			wrapped := wrapBrokerError("fetch master positions", err)
+			if !errors.Is(err, context.Canceled) {
+				masterErr = wrapped
+			}
+			return wrapped
+		}
+		masterPositions = pos
+		return nil
+	})
+
+	if len(followerIDs) > 0 {
+		g.Go(func() error {
+			loaded, err := s.store.Accounts(gCtx, followerIDs)
+			if err != nil {
+				return fmt.Errorf("load follower accounts: %w", err)
+			}
+			accs = loaded
+			return nil
+		})
 	}
+
+	for i, gf := range groupDetail.Followers {
+		i, gf := i, gf
+		g.Go(func() error {
+			displayName := gf.Name
+			if displayName == "" {
+				displayName = gf.BrokerAccountID
+			}
+
+			bFollower, err := s.resolver.ResolveBroker(gCtx, gf.AccountID)
+			if err != nil {
+				s.log().Warn("rebalance: resolve follower broker failed", "follower_id", gf.AccountID, "error", err)
+				return wrapBrokerError(fmt.Sprintf("resolve follower %s broker", displayName), err)
+			}
+
+			fPositions, _, err := s.getPositionsWithRetry(gCtx, bFollower, gf.AccountID)
+			if err != nil {
+				s.log().Warn("rebalance: fetch follower positions failed", "follower_id", gf.AccountID, "error", err)
+				return wrapBrokerError(fmt.Sprintf("fetch follower %s positions", displayName), err)
+			}
+
+			followerPositions[i] = fPositions
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		if masterErr != nil {
+			return domain.GroupRebalanceDiff{}, masterErr
+		}
+		return domain.GroupRebalanceDiff{}, err
+	}
+
 	accMap := make(map[uuid.UUID]domain.Account, len(accs))
 	for _, a := range accs {
 		accMap[a.ID] = a
 	}
+
+	lotSizes := s.fetchLotSizes(ctx, masterPositions, followerPositions...)
 
 	diffResult := domain.GroupRebalanceDiff{
 		GroupID:            groupID,
@@ -199,7 +296,7 @@ func (s *Service) ComputeGroupDiff(ctx context.Context, groupID uuid.UUID) (doma
 		Drifts:             make([]domain.FollowerDrift, 0),
 	}
 
-	for _, gf := range groupDetail.Followers {
+	for i, gf := range groupDetail.Followers {
 		fAcc, ok := accMap[gf.AccountID]
 		if !ok {
 			fAcc = domain.Account{
@@ -210,29 +307,7 @@ func (s *Service) ComputeGroupDiff(ctx context.Context, groupID uuid.UUID) (doma
 			}
 		}
 
-		displayName := gf.Name
-		if displayName == "" {
-			displayName = gf.BrokerAccountID
-		}
-
-		bFollower, err := s.resolver.ResolveBroker(ctx, gf.AccountID)
-		if err != nil {
-			s.log().Warn("rebalance: resolve follower broker failed", "follower_id", gf.AccountID, "error", err)
-			return domain.GroupRebalanceDiff{}, wrapBrokerError(fmt.Sprintf("resolve follower %s broker", displayName), err)
-		}
-
-		fPositions, _, err := s.getPositionsWithRetry(ctx, bFollower, gf.AccountID)
-		if err != nil {
-			s.log().Warn("rebalance: fetch follower positions failed", "follower_id", gf.AccountID, "error", err)
-			return domain.GroupRebalanceDiff{}, wrapBrokerError(fmt.Sprintf("fetch follower %s positions", displayName), err)
-		}
-
-		fDrift, err := s.calculateFollowerDrift(ctx, fAcc, masterPositions, fPositions)
-		if err != nil {
-			s.log().Warn("rebalance: calculate follower drift failed", "follower_id", gf.AccountID, "error", err)
-			return domain.GroupRebalanceDiff{}, fmt.Errorf("calculate follower %s drift: %w", displayName, err)
-		}
-
+		fDrift := s.calculateFollowerDrift(fAcc, masterPositions, followerPositions[i], lotSizes)
 		if len(fDrift.Symbols) > 0 {
 			diffResult.FollowersWithDrift++
 			diffResult.Drifts = append(diffResult.Drifts, fDrift)
@@ -258,12 +333,37 @@ func (s *Service) ComputeGroupDiff(ctx context.Context, groupID uuid.UUID) (doma
 	return diffResult, nil
 }
 
+func (s *Service) fetchLotSizes(ctx context.Context, masterPositions []broker.Position, followerPositions ...[]broker.Position) map[posKey]int {
+	lotSizes := make(map[posKey]int)
+	collect := func(positions []broker.Position) {
+		for _, p := range positions {
+			if p.Quantity == 0 {
+				continue
+			}
+			k := posKey{exchange: p.Exchange, symbol: p.Tradingsymbol}
+			if _, seen := lotSizes[k]; seen {
+				continue
+			}
+			lotSize, err := s.store.InstrumentLotSize(ctx, k.exchange, k.symbol)
+			if err != nil || lotSize <= 0 {
+				lotSize = 1 // fallback if missing from instrument master
+			}
+			lotSizes[k] = lotSize
+		}
+	}
+	collect(masterPositions)
+	for _, fp := range followerPositions {
+		collect(fp)
+	}
+	return lotSizes
+}
+
 func (s *Service) calculateFollowerDrift(
-	ctx context.Context,
 	followerAcc domain.Account,
 	masterPositions []broker.Position,
 	followerPositions []broker.Position,
-) (domain.FollowerDrift, error) {
+	lotSizes map[posKey]int,
+) domain.FollowerDrift {
 	cloneFactor := decimal.NewFromFloat(1.0)
 	if followerAcc.CloneFactor != nil && followerAcc.CloneFactor.Sign() > 0 {
 		cloneFactor = *followerAcc.CloneFactor
@@ -274,10 +374,6 @@ func (s *Service) calculateFollowerDrift(
 	}
 
 	// Index master positions by "EXCHANGE:SYMBOL"
-	type posKey struct {
-		exchange string
-		symbol   string
-	}
 	masterMap := make(map[posKey]broker.Position)
 	for _, mp := range masterPositions {
 		if mp.Quantity != 0 {
@@ -308,9 +404,9 @@ func (s *Service) calculateFollowerDrift(
 		mPos := masterMap[k]
 		fPos := followerMap[k]
 
-		lotSize, err := s.store.InstrumentLotSize(ctx, k.exchange, k.symbol)
-		if err != nil || lotSize <= 0 {
-			lotSize = 1 // fallback if missing from instrument master
+		lotSize := lotSizes[k]
+		if lotSize <= 0 {
+			lotSize = 1
 		}
 
 		product := mPos.Product
@@ -363,7 +459,7 @@ func (s *Service) calculateFollowerDrift(
 		Enabled:         followerAcc.Enabled,
 		CloneFactor:     cloneFactor,
 		Symbols:         symbolDrifts,
-	}, nil
+	}
 }
 
 // RebalanceAccount balances a single follower account against its master.

@@ -3,7 +3,9 @@ package rebalance_test
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"envoytrade/internal/broker"
 	"envoytrade/internal/domain"
@@ -24,6 +26,7 @@ type fakeRebalanceStore struct {
 	placedOrders   map[int64]string
 	failedOrders   map[int64]string
 	imbalances     map[uuid.UUID]bool
+	lotSizeCalls   int64
 }
 
 func (s *fakeRebalanceStore) SetGroupImbalance(ctx context.Context, groupID uuid.UUID, hasImbalance bool) error {
@@ -73,6 +76,7 @@ func (s *fakeRebalanceStore) GroupDetail(ctx context.Context, groupID uuid.UUID)
 }
 
 func (s *fakeRebalanceStore) InstrumentLotSize(ctx context.Context, exchange, symbol string) (int, error) {
+	atomic.AddInt64(&s.lotSizeCalls, 1)
 	key := exchange + ":" + symbol
 	if ls, ok := s.lotSizes[key]; ok {
 		return ls, nil
@@ -1547,6 +1551,220 @@ func TestRebalanceAccount_DuplicateTag_SkipsPlaceOrder(t *testing.T) {
 	}
 	if len(bFollower.Calls) != 0 || res.OrdersPlaced != 0 {
 		t.Errorf("expected PlaceOrder to be skipped on ErrDuplicate, got %d calls", len(bFollower.Calls))
+	}
+}
+
+type slowPosBroker struct {
+	*fake.Broker
+	delay time.Duration
+	err   error
+	onCtx func(ctx context.Context)
+}
+
+func (b *slowPosBroker) GetPositions(ctx context.Context) ([]broker.Position, error) {
+	if b.onCtx != nil {
+		b.onCtx(ctx)
+	}
+	if b.delay > 0 {
+		select {
+		case <-time.After(b.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if b.err != nil {
+		return nil, b.err
+	}
+	return b.Broker.GetPositions(ctx)
+}
+
+func TestComputeGroupDiff_FetchesFollowersConcurrently(t *testing.T) {
+	gID := uuid.New()
+	masterID := uuid.New()
+	cf := decimal.NewFromFloat(1.0)
+
+	const numFollowers = 5
+	followers := make([]domain.GroupFollower, numFollowers)
+	accounts := make(map[uuid.UUID]domain.Account, numFollowers)
+	brokers := map[uuid.UUID]broker.Broker{
+		masterID: &slowPosBroker{
+			Broker: &fake.Broker{Positions: []broker.Position{{Exchange: "NSE", Tradingsymbol: "RELIANCE", Product: "CNC", Quantity: 10}}},
+			delay:  60 * time.Millisecond,
+		},
+	}
+
+	for i := 0; i < numFollowers; i++ {
+		fID := uuid.New()
+		followers[i] = domain.GroupFollower{
+			AccountID: fID,
+			Name:      string(rune('A' + i)),
+			Enabled:   true,
+		}
+		accounts[fID] = domain.Account{ID: fID, Name: followers[i].Name, Role: "follower", CloneFactor: &cf, Enabled: true, MasterID: &gID}
+		brokers[fID] = &slowPosBroker{
+			Broker: &fake.Broker{},
+			delay:  60 * time.Millisecond,
+		}
+	}
+
+	store := &fakeRebalanceStore{
+		groupDetail: map[uuid.UUID]domain.GroupDetail{
+			gID: {GroupID: gID, MasterID: masterID, Followers: followers},
+		},
+		accounts: accounts,
+		lotSizes: map[string]int{"NSE:RELIANCE": 1},
+	}
+
+	svc := rebalance.NewService(store, &fakeResolver{brokers: brokers}, nil, nil)
+
+	start := time.Now()
+	diff, err := svc.ComputeGroupDiff(context.Background(), gID)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ComputeGroupDiff: %v", err)
+	}
+	if elapsed >= 180*time.Millisecond {
+		t.Fatalf("expected concurrent execution (<180ms), took %v", elapsed)
+	}
+	if len(diff.Drifts) != numFollowers {
+		t.Fatalf("expected %d drifts, got %d", numFollowers, len(diff.Drifts))
+	}
+	for i, f := range followers {
+		if diff.Drifts[i].AccountID != f.AccountID {
+			t.Errorf("drift order mismatch at %d: want %v, got %v", i, f.AccountID, diff.Drifts[i].AccountID)
+		}
+	}
+}
+
+func TestComputeAccountDiff_FetchesConcurrently(t *testing.T) {
+	masterID := uuid.New()
+	fID := uuid.New()
+	cf := decimal.NewFromFloat(1.0)
+
+	store := &fakeRebalanceStore{
+		accounts: map[uuid.UUID]domain.Account{
+			fID: {ID: fID, Role: "follower", CloneFactor: &cf, Enabled: true, MasterID: &masterID},
+		},
+		lotSizes: map[string]int{"NSE:INFY": 1},
+	}
+	svc := rebalance.NewService(store, &fakeResolver{
+		brokers: map[uuid.UUID]broker.Broker{
+			masterID: &slowPosBroker{
+				Broker: &fake.Broker{Positions: []broker.Position{{Exchange: "NSE", Tradingsymbol: "INFY", Product: "CNC", Quantity: 5}}},
+				delay:  60 * time.Millisecond,
+			},
+			fID: &slowPosBroker{
+				Broker: &fake.Broker{},
+				delay:  60 * time.Millisecond,
+			},
+		},
+	}, nil, nil)
+
+	start := time.Now()
+	drift, err := svc.ComputeAccountDiff(context.Background(), fID)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ComputeAccountDiff: %v", err)
+	}
+	if elapsed >= 105*time.Millisecond {
+		t.Fatalf("expected concurrent master+follower fetch (<105ms), took %v", elapsed)
+	}
+	if len(drift.Symbols) != 1 || drift.Symbols[0].DriftQty != 5 {
+		t.Fatalf("unexpected drift: %+v", drift)
+	}
+}
+
+func TestComputeGroupDiff_DeduplicatesInstrumentLotSize(t *testing.T) {
+	gID := uuid.New()
+	masterID := uuid.New()
+	cf := decimal.NewFromFloat(1.0)
+
+	const numFollowers = 5
+	followers := make([]domain.GroupFollower, numFollowers)
+	accounts := make(map[uuid.UUID]domain.Account, numFollowers)
+	brokers := map[uuid.UUID]broker.Broker{
+		masterID: &fake.Broker{Positions: []broker.Position{
+			{Exchange: "NSE", Tradingsymbol: "RELIANCE", Product: "CNC", Quantity: 10},
+			{Exchange: "NSE", Tradingsymbol: "TCS", Product: "CNC", Quantity: 2},
+		}},
+	}
+	for i := 0; i < numFollowers; i++ {
+		fID := uuid.New()
+		followers[i] = domain.GroupFollower{AccountID: fID, Enabled: true}
+		accounts[fID] = domain.Account{ID: fID, Role: "follower", CloneFactor: &cf, Enabled: true, MasterID: &gID}
+		brokers[fID] = &fake.Broker{}
+	}
+
+	store := &fakeRebalanceStore{
+		groupDetail: map[uuid.UUID]domain.GroupDetail{
+			gID: {GroupID: gID, MasterID: masterID, Followers: followers},
+		},
+		accounts: accounts,
+		lotSizes: map[string]int{"NSE:RELIANCE": 1, "NSE:TCS": 1},
+	}
+
+	svc := rebalance.NewService(store, &fakeResolver{brokers: brokers}, nil, nil)
+	if _, err := svc.ComputeGroupDiff(context.Background(), gID); err != nil {
+		t.Fatalf("ComputeGroupDiff: %v", err)
+	}
+	if got := atomic.LoadInt64(&store.lotSizeCalls); got != 2 {
+		t.Fatalf("expected 2 deduplicated InstrumentLotSize calls, got %d", got)
+	}
+}
+
+func TestComputeGroupDiff_ZeroFollowers(t *testing.T) {
+	gID := uuid.New()
+	masterID := uuid.New()
+
+	store := &fakeRebalanceStore{
+		groupDetail: map[uuid.UUID]domain.GroupDetail{
+			gID: {GroupID: gID, MasterID: masterID, Followers: nil},
+		},
+	}
+	svc := rebalance.NewService(store, &fakeResolver{
+		brokers: map[uuid.UUID]broker.Broker{
+			masterID: &fake.Broker{Positions: []broker.Position{{Exchange: "NSE", Tradingsymbol: "RELIANCE", Product: "CNC", Quantity: 10}}},
+		},
+	}, nil, nil)
+
+	diff, err := svc.ComputeGroupDiff(context.Background(), gID)
+	if err != nil {
+		t.Fatalf("ComputeGroupDiff zero followers: %v", err)
+	}
+	if diff.FollowersEvaluated != 0 || len(diff.Drifts) != 0 {
+		t.Fatalf("expected empty drifts, got %+v", diff)
+	}
+	if store.imbalances[gID] {
+		t.Errorf("expected has_imbalance=false for zero followers")
+	}
+}
+
+func TestComputeAccountDiff_FollowerAuthExpired_DoesNotMaskWithCanceledMaster(t *testing.T) {
+	masterID := uuid.New()
+	fID := uuid.New()
+	cf := decimal.NewFromFloat(1.0)
+
+	store := &fakeRebalanceStore{
+		accounts: map[uuid.UUID]domain.Account{
+			fID: {ID: fID, Role: "follower", CloneFactor: &cf, Enabled: true, MasterID: &masterID},
+		},
+	}
+	svc := rebalance.NewService(store, &fakeResolver{
+		brokers: map[uuid.UUID]broker.Broker{
+			masterID: &slowPosBroker{
+				Broker: &fake.Broker{},
+				delay:  200 * time.Millisecond,
+			},
+			fID: &slowPosBroker{
+				Broker: &fake.Broker{},
+				err:    errors.New("Incorrect `api_key` or `access_token`."),
+			},
+		},
+	}, nil, nil)
+
+	_, err := svc.ComputeAccountDiff(context.Background(), fID)
+	if !errors.Is(err, domain.ErrAuthExpired) {
+		t.Fatalf("expected ErrAuthExpired, got %v", err)
 	}
 }
 
