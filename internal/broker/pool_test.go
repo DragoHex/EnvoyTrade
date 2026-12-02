@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"envoytrade/internal/broker"
 
@@ -177,4 +178,216 @@ func TestAccountPool_ConcurrentAccess(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+func TestAccountPool_DifferentAccountsResolveConcurrently(t *testing.T) {
+	accA := uuid.New()
+	accB := uuid.New()
+	accC := uuid.New()
+
+	aStarted := make(chan struct{})
+	releaseA := make(chan struct{})
+
+	pool := broker.NewAccountPool(broker.ResolverFunc(func(ctx context.Context, id uuid.UUID) (broker.Broker, error) {
+		if id == accA {
+			close(aStarted)
+			<-releaseA
+		}
+		return &dummyPoolBroker{id: id.String()}, nil
+	}))
+
+	ctx := context.Background()
+	// Pre-warm accC so we also verify cache-hit RLock is never blocked by accA.
+	if _, err := pool.ResolveBroker(ctx, accC); err != nil {
+		t.Fatalf("prewarm accC: %v", err)
+	}
+
+	aDone := make(chan error, 1)
+	go func() {
+		_, err := pool.ResolveBroker(ctx, accA)
+		aDone <- err
+	}()
+
+	<-aStarted
+
+	bDone := make(chan error, 1)
+	go func() {
+		if _, err := pool.ResolveBroker(ctx, accC); err != nil {
+			bDone <- err
+			return
+		}
+		_, err := pool.ResolveBroker(ctx, accB)
+		bDone <- err
+	}()
+
+	select {
+	case err := <-bDone:
+		if err != nil {
+			t.Fatalf("resolve accC/accB failed: %v", err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		close(releaseA)
+		t.Fatal("Account B/C blocked while Account A was resolving")
+	}
+
+	close(releaseA)
+	if err := <-aDone; err != nil {
+		t.Fatalf("resolve accA failed: %v", err)
+	}
+}
+
+func TestAccountPool_SameAccountCoalesces(t *testing.T) {
+	accID := uuid.New()
+	var calls int64
+	gate := make(chan struct{})
+	firstEntered := make(chan struct{}, 1)
+
+	pool := broker.NewAccountPool(broker.ResolverFunc(func(ctx context.Context, id uuid.UUID) (broker.Broker, error) {
+		n := atomic.AddInt64(&calls, 1)
+		if n == 1 {
+			select {
+			case firstEntered <- struct{}{}:
+			default:
+			}
+			<-gate
+		}
+		return &dummyPoolBroker{id: fmt.Sprintf("b-%d", n)}, nil
+	}))
+
+	const workers = 5
+	results := make([]broker.Broker, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = pool.ResolveBroker(context.Background(), accID)
+		}(i)
+	}
+
+	<-firstEntered
+	time.Sleep(30 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+
+	if got := atomic.LoadInt64(&calls); got != 1 {
+		t.Fatalf("expected 1 resolver call for concurrent same-account misses, got %d", got)
+	}
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d err: %v", i, errs[i])
+		}
+		if results[i] != results[0] {
+			t.Fatalf("worker %d got different broker pointer %p vs %p", i, results[i], results[0])
+		}
+	}
+}
+
+func TestAccountPool_EvictDuringInFlightResolve_DoesNotCacheStale(t *testing.T) {
+	accID := uuid.New()
+	var calls int64
+	inFlightStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	pool := broker.NewAccountPool(broker.ResolverFunc(func(ctx context.Context, id uuid.UUID) (broker.Broker, error) {
+		n := atomic.AddInt64(&calls, 1)
+		if n == 1 {
+			close(inFlightStarted)
+			<-releaseFirst
+			return &dummyPoolBroker{id: "stale"}, nil
+		}
+		return &dummyPoolBroker{id: "fresh"}, nil
+	}))
+
+	ctx := context.Background()
+	firstDone := make(chan broker.Broker, 1)
+	go func() {
+		b, _ := pool.ResolveBroker(ctx, accID)
+		firstDone <- b
+	}()
+
+	<-inFlightStarted
+
+	evictDone := make(chan struct{})
+	go func() {
+		pool.Evict(accID)
+		close(evictDone)
+	}()
+
+	select {
+	case <-evictDone:
+	case <-time.After(300 * time.Millisecond):
+		close(releaseFirst)
+		t.Fatal("Evict blocked while ResolveBroker was in-flight")
+	}
+
+	close(releaseFirst)
+	<-firstDone
+
+	if pool.Count() != 0 {
+		t.Fatalf("expected stale in-flight broker not to be cached after Evict, count=%d", pool.Count())
+	}
+
+	b2, err := pool.ResolveBroker(ctx, accID)
+	if err != nil {
+		t.Fatalf("second resolve failed: %v", err)
+	}
+	if b2.(*dummyPoolBroker).id != "fresh" {
+		t.Fatalf("expected fresh broker after Evict, got %q", b2.(*dummyPoolBroker).id)
+	}
+}
+
+func TestAccountPool_EvictAllDuringInFlightResolve_DoesNotCacheStale(t *testing.T) {
+	accID := uuid.New()
+	var calls int64
+	inFlightStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	pool := broker.NewAccountPool(broker.ResolverFunc(func(ctx context.Context, id uuid.UUID) (broker.Broker, error) {
+		n := atomic.AddInt64(&calls, 1)
+		if n == 1 {
+			close(inFlightStarted)
+			<-releaseFirst
+			return &dummyPoolBroker{id: "stale"}, nil
+		}
+		return &dummyPoolBroker{id: "fresh"}, nil
+	}))
+
+	ctx := context.Background()
+	firstDone := make(chan struct{})
+	go func() {
+		_, _ = pool.ResolveBroker(ctx, accID)
+		close(firstDone)
+	}()
+
+	<-inFlightStarted
+
+	evictDone := make(chan struct{})
+	go func() {
+		pool.EvictAll()
+		close(evictDone)
+	}()
+
+	select {
+	case <-evictDone:
+	case <-time.After(300 * time.Millisecond):
+		close(releaseFirst)
+		t.Fatal("EvictAll blocked while ResolveBroker was in-flight")
+	}
+
+	close(releaseFirst)
+	<-firstDone
+
+	if pool.Count() != 0 {
+		t.Fatalf("expected stale in-flight broker not to be cached after EvictAll, count=%d", pool.Count())
+	}
+
+	b2, err := pool.ResolveBroker(ctx, accID)
+	if err != nil {
+		t.Fatalf("second resolve failed: %v", err)
+	}
+	if b2.(*dummyPoolBroker).id != "fresh" {
+		t.Fatalf("expected fresh broker after EvictAll, got %q", b2.(*dummyPoolBroker).id)
+	}
 }

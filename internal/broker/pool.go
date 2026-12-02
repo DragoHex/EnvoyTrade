@@ -23,17 +23,24 @@ func (f ResolverFunc) ResolveBroker(ctx context.Context, accountID uuid.UUID) (B
 // AccountPool caches instantiated Broker instances per account ID (Tier 2 cache).
 // It is fully thread-safe for concurrent reads and writes, avoiding redundant
 // credential lookups while allowing underlying HTTP connections to be reused.
+// Slow cache-miss resolutions are serialized per account rather than across the
+// entire pool so one slow or failing account never stalls unrelated accounts.
 type AccountPool struct {
-	mu       sync.RWMutex
-	brokers  map[uuid.UUID]Broker
-	resolver Resolver
+	mu        sync.RWMutex
+	brokers   map[uuid.UUID]Broker
+	acctLocks map[uuid.UUID]*sync.Mutex
+	evictGen  map[uuid.UUID]uint64
+	globalGen uint64
+	resolver  Resolver
 }
 
 // NewAccountPool creates a new AccountPool with the given underlying resolver.
 func NewAccountPool(resolver Resolver) *AccountPool {
 	return &AccountPool{
-		brokers:  make(map[uuid.UUID]Broker),
-		resolver: resolver,
+		brokers:   make(map[uuid.UUID]Broker),
+		acctLocks: make(map[uuid.UUID]*sync.Mutex),
+		evictGen:  make(map[uuid.UUID]uint64),
+		resolver:  resolver,
 	}
 }
 
@@ -46,25 +53,54 @@ func (p *AccountPool) ResolveBroker(ctx context.Context, accountID uuid.UUID) (B
 		return b, nil
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	// Double-check after acquiring write lock
+	acctMu := p.accountLock(accountID)
+	acctMu.Lock()
+	defer acctMu.Unlock()
+
+	p.mu.RLock()
 	if b, ok = p.brokers[accountID]; ok {
+		p.mu.RUnlock()
 		return b, nil
 	}
+	startGlobalGen := p.globalGen
+	startAcctGen := p.evictGen[accountID]
+	p.mu.RUnlock()
 
 	fresh, err := p.resolver.ResolveBroker(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
-	p.brokers[accountID] = fresh
+
+	p.mu.Lock()
+	if p.globalGen == startGlobalGen && p.evictGen[accountID] == startAcctGen {
+		p.brokers[accountID] = fresh
+	}
+	p.mu.Unlock()
 	return fresh, nil
+}
+
+func (p *AccountPool) accountLock(accountID uuid.UUID) *sync.Mutex {
+	p.mu.RLock()
+	m, ok := p.acctLocks[accountID]
+	p.mu.RUnlock()
+	if ok {
+		return m
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if m, ok = p.acctLocks[accountID]; !ok {
+		m = &sync.Mutex{}
+		p.acctLocks[accountID] = m
+	}
+	return m
 }
 
 // Evict removes an account's Broker from the cache (e.g. on token refresh or credential update).
 func (p *AccountPool) Evict(accountID uuid.UUID) {
 	p.mu.Lock()
 	delete(p.brokers, accountID)
+	p.evictGen[accountID]++
 	p.mu.Unlock()
 }
 
@@ -72,6 +108,7 @@ func (p *AccountPool) Evict(accountID uuid.UUID) {
 func (p *AccountPool) EvictAll() {
 	p.mu.Lock()
 	p.brokers = make(map[uuid.UUID]Broker)
+	p.globalGen++
 	p.mu.Unlock()
 }
 

@@ -506,7 +506,7 @@ func run(logger *slog.Logger) error {
 	brokerResolver := &serverBrokerResolver{
 		store:    store,
 		registry: brokerRegistry,
-		syncer:   multiSyncer,
+		syncer:   syncer,
 	}
 	accountPool := broker.NewAccountPool(brokerResolver)
 	evicter := accountPool
