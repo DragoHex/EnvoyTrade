@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"envoytrade/internal/broker"
 	"envoytrade/internal/domain"
@@ -351,5 +353,194 @@ func TestIntegration_Rebalance_MasterAccountReturnsNotFound(t *testing.T) {
 	}
 	if _, err := svc.RebalanceAccount(ctx, masterID); !errors.Is(err, domain.ErrNotFound) {
 		t.Errorf("RebalanceAccount on master: expected ErrNotFound, got %v", err)
+	}
+}
+
+type slowIntBroker struct {
+	*fake.Broker
+	delay time.Duration
+}
+
+func (b *slowIntBroker) GetPositions(ctx context.Context) ([]broker.Position, error) {
+	if b.delay > 0 {
+		select {
+		case <-time.After(b.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return b.Broker.GetPositions(ctx)
+}
+
+func seedAdditionalFollower(t *testing.T, store *postgres.Store, pool *pgxpool.Pool, groupID uuid.UUID, tag string) uuid.UUID {
+	t.Helper()
+	ctx := context.Background()
+	fID := uuid.New()
+	if err := store.CreateAccount(ctx, fID, "Follower "+tag, "follower", "kite", "F-"+tag+"-"+fID.String()[:6], "k-"+tag, "s-"+tag, "10.0.1."+tag); err != nil {
+		t.Fatalf("CreateAccount follower %s: %v", tag, err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO follow_links (follower_id, group_id, clone_factor, enabled)
+		VALUES ($1, $2, 1.0, true)
+	`, fID, groupID); err != nil {
+		t.Fatalf("insert follow_link %s: %v", tag, err)
+	}
+	return fID
+}
+
+func TestIntegration_ComputeGroupDiff_ParallelWithAccountPool(t *testing.T) {
+	store, pool := setupRebalanceIntegrationDB(t)
+	ctx := context.Background()
+
+	groupID, masterID, f1 := seedGroupAndFollower(t, store, pool, "1.0", nil, true)
+	f2 := seedAdditionalFollower(t, store, pool, groupID, "2")
+	f3 := seedAdditionalFollower(t, store, pool, groupID, "3")
+	f4 := seedAdditionalFollower(t, store, pool, groupID, "4")
+	seedInstrument(t, pool, 1001, "NFO", "NIFTY26OCTFUT", 75)
+
+	brokers := map[uuid.UUID]broker.Broker{
+		masterID: &slowIntBroker{
+			Broker: &fake.Broker{Positions: []broker.Position{{Exchange: "NFO", Tradingsymbol: "NIFTY26OCTFUT", Product: "NRML", Quantity: 75}}},
+			delay:  60 * time.Millisecond,
+		},
+		f1: &slowIntBroker{Broker: &fake.Broker{}, delay: 60 * time.Millisecond},
+		f2: &slowIntBroker{Broker: &fake.Broker{}, delay: 60 * time.Millisecond},
+		f3: &slowIntBroker{Broker: &fake.Broker{}, delay: 60 * time.Millisecond},
+		f4: &slowIntBroker{Broker: &fake.Broker{}, delay: 60 * time.Millisecond},
+	}
+
+	acctPool := broker.NewAccountPool(broker.ResolverFunc(func(ctx context.Context, id uuid.UUID) (broker.Broker, error) {
+		time.Sleep(60 * time.Millisecond)
+		b, ok := brokers[id]
+		if !ok {
+			return nil, domain.ErrNotFound
+		}
+		return b, nil
+	}))
+
+	svc := rebalance.NewService(store, acctPool, nil, nil)
+
+	start := time.Now()
+	diff, err := svc.ComputeGroupDiff(ctx, groupID)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ComputeGroupDiff: %v", err)
+	}
+	// 5 cold-cache resolves (60ms each) + 5 GetPositions (60ms each) would take >= 600ms sequentially.
+	if elapsed >= 350*time.Millisecond {
+		t.Fatalf("expected parallel AccountPool + GetPositions (<350ms), took %v", elapsed)
+	}
+	if diff.FollowersEvaluated != 4 || diff.FollowersWithDrift != 4 {
+		t.Fatalf("expected 4 drifting followers, got evaluated=%d drift=%d", diff.FollowersEvaluated, diff.FollowersWithDrift)
+	}
+}
+
+func TestIntegration_AccountPool_StuckReconDoesNotBlockRebalance(t *testing.T) {
+	store, pool := setupRebalanceIntegrationDB(t)
+	ctx := context.Background()
+
+	groupID, masterID, followerID := seedGroupAndFollower(t, store, pool, "1.0", nil, true)
+	seedInstrument(t, pool, 1002, "NSE", "RELIANCE", 1)
+
+	stuckAccountID := uuid.New()
+	stuckEntered := make(chan struct{})
+	releaseStuck := make(chan struct{})
+
+	acctPool := broker.NewAccountPool(broker.ResolverFunc(func(ctx context.Context, id uuid.UUID) (broker.Broker, error) {
+		if id == stuckAccountID {
+			close(stuckEntered)
+			<-releaseStuck
+			return &fake.Broker{}, nil
+		}
+		if id == masterID {
+			return &fake.Broker{Positions: []broker.Position{{Exchange: "NSE", Tradingsymbol: "RELIANCE", Product: "CNC", Quantity: 10}}}, nil
+		}
+		if id == followerID {
+			return &fake.Broker{}, nil
+		}
+		return nil, domain.ErrNotFound
+	}))
+
+	reconDone := make(chan error, 1)
+	go func() {
+		_, err := acctPool.ResolveBroker(ctx, stuckAccountID)
+		reconDone <- err
+	}()
+	<-stuckEntered
+
+	svc := rebalance.NewService(store, acctPool, nil, nil)
+	diffDone := make(chan error, 1)
+	go func() {
+		diff, err := svc.ComputeGroupDiff(ctx, groupID)
+		if err == nil && diff.FollowersWithDrift != 1 {
+			err = fmt.Errorf("expected 1 drift, got %d", diff.FollowersWithDrift)
+		}
+		diffDone <- err
+	}()
+
+	select {
+	case err := <-diffDone:
+		if err != nil {
+			close(releaseStuck)
+			t.Fatalf("ComputeGroupDiff failed while unrelated account stuck: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		close(releaseStuck)
+		t.Fatal("ComputeGroupDiff blocked by unrelated account stuck in AccountPool.ResolveBroker")
+	}
+
+	close(releaseStuck)
+	if err := <-reconDone; err != nil {
+		t.Fatalf("recon resolve failed: %v", err)
+	}
+}
+
+func TestIntegration_AccountPool_EvictDuringInFlightResolve_RebalanceSeesFresh(t *testing.T) {
+	store, pool := setupRebalanceIntegrationDB(t)
+	ctx := context.Background()
+
+	_, masterID, followerID := seedGroupAndFollower(t, store, pool, "1.0", nil, true)
+	seedInstrument(t, pool, 1002, "NSE", "RELIANCE", 1)
+
+	var followerResolveCount int64
+	inFlightEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	acctPool := broker.NewAccountPool(broker.ResolverFunc(func(ctx context.Context, id uuid.UUID) (broker.Broker, error) {
+		if id == masterID {
+			return &fake.Broker{Positions: []broker.Position{{Exchange: "NSE", Tradingsymbol: "RELIANCE", Product: "CNC", Quantity: 10}}}, nil
+		}
+		if id == followerID {
+			n := atomic.AddInt64(&followerResolveCount, 1)
+			if n == 1 {
+				close(inFlightEntered)
+				<-releaseFirst
+				// Stale broker reports 0 positions
+				return &fake.Broker{}, nil
+			}
+			// Fresh broker reports 10 positions (in equilibrium)
+			return &fake.Broker{Positions: []broker.Position{{Exchange: "NSE", Tradingsymbol: "RELIANCE", Product: "CNC", Quantity: 10}}}, nil
+		}
+		return nil, domain.ErrNotFound
+	}))
+
+	firstDone := make(chan struct{})
+	go func() {
+		_, _ = acctPool.ResolveBroker(ctx, followerID)
+		close(firstDone)
+	}()
+
+	<-inFlightEntered
+	acctPool.Evict(followerID)
+	close(releaseFirst)
+	<-firstDone
+
+	svc := rebalance.NewService(store, acctPool, nil, nil)
+	drift, err := svc.ComputeAccountDiff(ctx, followerID)
+	if err != nil {
+		t.Fatalf("ComputeAccountDiff: %v", err)
+	}
+	if len(drift.Symbols) != 0 {
+		t.Fatalf("expected 0 drift from fresh broker after Evict, got %+v", drift.Symbols)
 	}
 }
