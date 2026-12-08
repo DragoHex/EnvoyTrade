@@ -97,6 +97,14 @@ export function AccountQuotaPopover(props: AccountQuotaPopoverProps) {
     return 'var(--color-accent, #10b981)'
   }
 
+  const normalizeQuotaKey = (raw: string): string => {
+    const k = raw.toLowerCase().trim()
+    if (k === 'zerodha') return 'kite'
+    if (k === 'kotak' || k === 'kotak neo' || k === 'kotak-neo' || k === 'kotak_neo') return 'kotakneo'
+    if (k === 'angel' || k === 'angel one' || k === 'angel-one' || k === 'angel_one') return 'angelone'
+    return k
+  }
+
   const brokersList = () => {
     const limits = props.brokerLimits ?? {}
     const used = props.brokerUsed ?? {}
@@ -105,8 +113,14 @@ export function AccountQuotaPopover(props: AccountQuotaPopoverProps) {
     if (calcGeneralUsed == null) {
       let excess = 0
       for (const [k, count] of Object.entries(used)) {
-        if (k === 'general') continue
-        const limit = limits[k] ?? 0
+        const bKey = normalizeQuotaKey(k)
+        if (bKey === 'general') continue
+        const limit =
+          bKey === 'kotakneo'
+            ? (limits[bKey] ?? limits['kotak'] ?? 0)
+            : bKey === 'angelone'
+            ? (limits[bKey] ?? limits['angel'] ?? 0)
+            : (limits[bKey] ?? 0)
         if (count > limit) {
           excess += count - limit
         }
@@ -114,25 +128,31 @@ export function AccountQuotaPopover(props: AccountQuotaPopoverProps) {
       calcGeneralUsed = excess
     }
 
-    const coreKeys = ['kite', 'dhan', 'kotakneo', 'general']
-    const allKeys = new Set([
-      ...coreKeys,
-      ...Object.keys(limits),
-      ...Object.keys(used),
-    ])
+    const coreKeys = ['kite', 'dhan', 'kotakneo', 'angelone', 'general']
+    const allKeys = new Set<string>(coreKeys)
+    for (const k of Object.keys(limits)) allKeys.add(normalizeQuotaKey(k))
+    for (const k of Object.keys(used)) allKeys.add(normalizeQuotaKey(k))
 
     const result: Array<{ id: string; name: string; limit: number; used: number }> = []
 
-    for (const key of allKeys) {
-      let bKey = key.toLowerCase()
-      if (bKey === 'kotak') {
-        bKey = 'kotakneo'
-      }
+    for (const bKey of allKeys) {
       if (bKey === 'testbroker') {
         continue // dev mock broker strictly hidden from client breakdown
       }
-      const limit = limits[bKey] ?? limits['kotak'] ?? 0
-      const u = bKey === 'general' ? calcGeneralUsed : (used[bKey] ?? used['kotak'] ?? 0)
+      const limit =
+        bKey === 'kotakneo'
+          ? (limits[bKey] ?? limits['kotak'] ?? 0)
+          : bKey === 'angelone'
+          ? (limits[bKey] ?? limits['angel'] ?? 0)
+          : (limits[bKey] ?? 0)
+      const u =
+        bKey === 'general'
+          ? calcGeneralUsed
+          : bKey === 'kotakneo'
+          ? (used[bKey] ?? used['kotak'] ?? 0)
+          : bKey === 'angelone'
+          ? (used[bKey] ?? used['angel'] ?? 0)
+          : (used[bKey] ?? 0)
 
       if (!coreKeys.includes(bKey) && limit <= 0 && u <= 0) {
         continue
@@ -153,7 +173,7 @@ export function AccountQuotaPopover(props: AccountQuotaPopoverProps) {
       })
     }
 
-    const order = ['kite', 'dhan', 'kotakneo', 'general']
+    const order = ['kite', 'dhan', 'kotakneo', 'angelone', 'general']
     return result.sort((a, b) => {
       const idxA = order.indexOf(a.id)
       const idxB = order.indexOf(b.id)

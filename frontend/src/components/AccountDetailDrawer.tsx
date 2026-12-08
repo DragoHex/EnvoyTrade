@@ -18,7 +18,16 @@ function normalizeBroker(b: string): string {
   const s = b.toLowerCase().trim()
   if (s === 'kite') return 'zerodha'
   if (s === 'kotakneo' || s === 'kotak neo' || s === 'kotak-neo' || s === 'kotak_neo') return 'kotak'
+  if (s === 'angel' || s === 'angel one' || s === 'angel-one' || s === 'angel_one') return 'angelone'
   if (s === 'test_broker') return 'testbroker'
+  return s
+}
+
+function canonicalQuotaBroker(b?: string): string {
+  const s = (b || 'kite').toLowerCase().trim()
+  if (s === 'zerodha') return 'kite'
+  if (s === 'kotak' || s === 'kotak neo' || s === 'kotak-neo' || s === 'kotak_neo') return 'kotakneo'
+  if (s === 'angel' || s === 'angel one' || s === 'angel-one' || s === 'angel_one') return 'angelone'
   return s
 }
 
@@ -71,7 +80,7 @@ export function AccountDetailDrawer(props: {
   const [totpSecret, setTotpSecret] = createSignal('')
   const [accessToken, setAccessToken] = createSignal('')
   const [availableIPs, setAvailableIPs] = createSignal<AvailableProxyIPsResponse>({ ipv4: [], ipv6: [] })
-  const [ipType, setIpType] = createSignal<'na' | 'ipv4' | 'ipv6'>('ipv4')
+  const [ipType, setIpType] = createSignal<'na' | 'ipv4' | 'ipv6'>('ipv6')
   const [ip, setIp] = createSignal('')
   const [cloneFactor, setCloneFactor] = createSignal('1')
   const [maxQtyPerOrder, setMaxQtyPerOrder] = createSignal('')
@@ -137,24 +146,24 @@ export function AccountDetailDrawer(props: {
           setIpType(a.ip.includes(':') ? 'ipv6' : 'ipv4')
         } else {
           setIp('')
-          setIpType(targetRole === 'master' ? 'na' : 'ipv4')
+          setIpType(targetRole === 'master' ? 'na' : 'ipv6')
         }
 
         // Load available proxy IPs
         fetchAvailableProxyIPs(a?.id)
           .then((ips) => {
             setAvailableIPs(ips)
-            // If follower and still empty, auto-assign first available IP
+            // If follower and still empty, auto-assign first available IP (IPv6 preferred)
             if (untrack(role) === 'follower' && !untrack(ip)) {
               const b = untrack(broker)
               const v4 = getPrioritizedCompatibleIPs(ips.ipv4 || [], b)
               const v6 = getPrioritizedCompatibleIPs(ips.ipv6 || [], b)
-              if (v4.length > 0) {
-                setIpType('ipv4')
-                setIp(v4[0].ipAddress)
-              } else if (v6.length > 0) {
+              if (v6.length > 0) {
                 setIpType('ipv6')
                 setIp(v6[0].ipAddress)
+              } else if (v4.length > 0) {
+                setIpType('ipv4')
+                setIp(v4[0].ipAddress)
               }
             }
           })
@@ -181,12 +190,8 @@ export function AccountDetailDrawer(props: {
 
   const brokerUsed = createMemo(() => {
     const list = props.existingAccounts ?? []
-    const cur = currentBroker() === 'kotak' ? 'kotakneo' : currentBroker()
-    return list.filter((a) => {
-      let b = (a.broker || 'kite').toLowerCase()
-      if (b === 'kotak') b = 'kotakneo'
-      return b === cur
-    }).length
+    const cur = canonicalQuotaBroker(currentBroker())
+    return list.filter((a) => canonicalQuotaBroker(a.broker) === cur).length
   })
 
   // Calculate excess accounts consuming generalist capacity across all brokers
@@ -196,13 +201,13 @@ export function AccountDetailDrawer(props: {
     const accounts = props.existingAccounts ?? []
     const counts: Record<string, number> = {}
     for (const a of accounts) {
-      let b = (a.broker || 'kite').toLowerCase()
-      if (b === 'kotak') b = 'kotakneo'
+      const b = canonicalQuotaBroker(a.broker)
       counts[b] = (counts[b] || 0) + 1
     }
     let excessSum = 0
     for (const [b, count] of Object.entries(counts)) {
-      const dedicated = limits[b] ?? 0
+      const dedicated =
+        b === 'kotakneo' ? (limits[b] ?? limits['kotak'] ?? 0) : (limits[b] ?? 0)
       if (count > dedicated) {
         excessSum += count - dedicated
       }
@@ -215,14 +220,9 @@ export function AccountDetailDrawer(props: {
     if (props.maxAccounts === -1) return false
     const limits = props.brokerLimits
     if (!limits || Object.keys(limits).length === 0) return false
-    let b = brokerName.toLowerCase()
-    if (b === 'kotak') b = 'kotakneo'
-    const bLimit = limits[b] ?? limits['kotak'] ?? 0
-    const bUsed = (props.existingAccounts ?? []).filter((a) => {
-      let ab = (a.broker || 'kite').toLowerCase()
-      if (ab === 'kotak') ab = 'kotakneo'
-      return ab === b
-    }).length
+    const b = canonicalQuotaBroker(brokerName)
+    const bLimit = b === 'kotakneo' ? (limits[b] ?? limits['kotak'] ?? 0) : (limits[b] ?? 0)
+    const bUsed = (props.existingAccounts ?? []).filter((a) => canonicalQuotaBroker(a.broker) === b).length
     if (bUsed < bLimit) return false
     const genRemaining = generalLimit() - generalUsed()
     return genRemaining <= 0
@@ -284,14 +284,14 @@ export function AccountDetailDrawer(props: {
         const b = broker()
         const v4 = getPrioritizedCompatibleIPs(pool.ipv4 || [], b)
         const v6 = getPrioritizedCompatibleIPs(pool.ipv6 || [], b)
-        if (v4.length > 0) {
-          setIpType('ipv4')
-          setIp(v4[0].ipAddress)
-        } else if (v6.length > 0) {
+        if (v6.length > 0) {
           setIpType('ipv6')
           setIp(v6[0].ipAddress)
-        } else {
+        } else if (v4.length > 0) {
           setIpType('ipv4')
+          setIp(v4[0].ipAddress)
+        } else {
+          setIpType('ipv6')
           setIp('')
         }
       }
@@ -355,8 +355,10 @@ export function AccountDetailDrawer(props: {
             trimmedApiKey = `+91${trimmedApiKey}`
           }
           if (trimmedApiKey !== (a.apiKey ?? '')) patch.apiKey = trimmedApiKey
-          const trimmedApiSecret = apiSecret().trim()
-          if (trimmedApiSecret !== (a.apiSecret ?? '')) patch.apiSecret = trimmedApiSecret
+          if (broker() !== 'angelone' && broker() !== 'angel') {
+            const trimmedApiSecret = apiSecret().trim()
+            if (trimmedApiSecret !== (a.apiSecret ?? '')) patch.apiSecret = trimmedApiSecret
+          }
           const trimmedPass = password().trim()
           const trimmedTotp = totpSecret().trim()
           if (trimmedPass) patch.password = trimmedPass
@@ -424,8 +426,10 @@ export function AccountDetailDrawer(props: {
             trimmedApiKey = `+91${trimmedApiKey}`
           }
           if (trimmedApiKey) body.apiKey = trimmedApiKey
-          const trimmedApiSecret = apiSecret().trim()
-          if (trimmedApiSecret) body.apiSecret = trimmedApiSecret
+          if (broker() !== 'angelone' && broker() !== 'angel') {
+            const trimmedApiSecret = apiSecret().trim()
+            if (trimmedApiSecret) body.apiSecret = trimmedApiSecret
+          }
           const trimmedPass = password().trim()
           const trimmedTotp = totpSecret().trim()
           if (trimmedPass) body.password = trimmedPass
@@ -513,6 +517,8 @@ export function AccountDetailDrawer(props: {
                   ? 'Please enter your Dhan Access Token below to reconnect.'
                   : broker() === 'kotakneo'
                   ? 'Please re-enter your Kotak Neo MPIN and TOTP secret below to reconnect.'
+                  : broker() === 'angelone'
+                  ? 'Please re-enter your Angel One PIN/Password and TOTP secret below to reconnect.'
                   : 'Please re-enter your Kite password and TOTP secret below to reconnect.'}
               </div>
             </Show>
@@ -575,12 +581,26 @@ export function AccountDetailDrawer(props: {
               />
             </label>
             <label>
-              {broker() === 'dhan' ? 'Dhan Client ID' : broker() === 'kotakneo' || broker() === 'kotak' ? 'Kotak Neo Client ID (UCC)' : 'Broker User ID'}
+              {broker() === 'dhan'
+                ? 'Dhan Client ID'
+                : broker() === 'kotakneo' || broker() === 'kotak'
+                ? 'Kotak Neo Client ID (UCC)'
+                : broker() === 'angelone' || broker() === 'angel'
+                ? 'Angel One Client Code'
+                : 'Broker User ID'}
               <input
                 value={brokerAccountId()}
                 disabled={isEdit()}
                 onInput={(e) => setBrokerAccountId(e.currentTarget.value)}
-                placeholder={broker() === 'dhan' ? 'e.g. 1000000001' : broker() === 'kotakneo' || broker() === 'kotak' ? 'e.g. X12345' : ''}
+                placeholder={
+                  broker() === 'dhan'
+                    ? 'e.g. 1000000001'
+                    : broker() === 'kotakneo' || broker() === 'kotak'
+                    ? 'e.g. X12345'
+                    : broker() === 'angelone' || broker() === 'angel'
+                    ? 'e.g. A123456'
+                    : ''
+                }
                 required
               />
             </label>
@@ -673,13 +693,15 @@ export function AccountDetailDrawer(props: {
             </Show>
             <Show when={broker() !== 'dhan' && broker() !== 'kotakneo' && broker() !== 'kotak'}>
               <label>
-                API Key
+                {broker() === 'angelone' || broker() === 'angel' ? 'SmartAPI API Key' : 'API Key'}
                 <input value={apiKey()} onInput={(e) => setApiKey(e.currentTarget.value)} />
               </label>
-              <label>
-                API Secret
-                <input value={apiSecret()} onInput={(e) => setApiSecret(e.currentTarget.value.trim())} />
-              </label>
+              <Show when={broker() !== 'angelone' && broker() !== 'angel'}>
+                <label>
+                  API Secret
+                  <input value={apiSecret()} onInput={(e) => setApiSecret(e.currentTarget.value.trim())} />
+                </label>
+              </Show>
               <Show when={(broker() === 'kite' || broker() === 'zerodha') && apiSecret().trim().length > 0}>
                 <span
                   style={{
@@ -694,12 +716,18 @@ export function AccountDetailDrawer(props: {
                 </span>
               </Show>
               <label>
-                Password (Kite Login)
+                {broker() === 'angelone' || broker() === 'angel' ? 'Password / PIN (Angel One)' : 'Password (Kite Login)'}
                 <input
                   type="password"
                   value={password()}
                   onInput={(e) => setPassword(e.currentTarget.value)}
-                  placeholder={isEdit() ? '•••••••• (leave blank to keep unchanged)' : 'Zerodha Kite Password'}
+                  placeholder={
+                    isEdit()
+                      ? '•••••••• (leave blank to keep unchanged)'
+                      : broker() === 'angelone' || broker() === 'angel'
+                      ? 'Angel One Trading PIN / Password'
+                      : 'Zerodha Kite Password'
+                  }
                   autocomplete="new-password"
                 />
               </label>

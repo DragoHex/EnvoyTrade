@@ -131,6 +131,8 @@ describe('BrokerLogo', () => {
     expect(getBrokerConfig('kotakneo').name).toBe('Kotak Neo')
     expect(getBrokerConfig('KOTAKNEO').name).toBe('Kotak Neo')
     expect(getBrokerConfig('kotak').name).toBe('Kotak Neo')
+    expect(getBrokerConfig('angelone').name).toBe('Angel One')
+    expect(getBrokerConfig('angel').name).toBe('Angel One')
     expect(getBrokerConfig('other').name).toBe('Other')
     expect(getBrokerConfig('').name).toBe('Unknown Broker')
   })

@@ -1,7 +1,7 @@
 import { render, screen } from '@solidjs/testing-library'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
-import { AccountDetailDrawer } from './AccountDetailDrawer'
+import { AccountDetailDrawer, isCompatibleIP } from './AccountDetailDrawer'
 import type { Account } from '../api'
 import * as api from '../api'
 
@@ -320,7 +320,7 @@ describe('AccountDetailDrawer', () => {
     expect(alert).toHaveTextContent('Please re-enter your Kotak Neo MPIN and TOTP secret below to reconnect.')
   })
 
-  it('create mode, role=follower with available proxy IPs: auto-assigns IPv4, and switches to IPv6 on dropdown select', async () => {
+  it('create mode, role=follower with available proxy IPs: auto-assigns IPv6, and switches to IPv4 on dropdown select', async () => {
     vi.spyOn(api, 'fetchAvailableProxyIPs').mockResolvedValue({
       ipv4: [
         {
@@ -350,14 +350,53 @@ describe('AccountDetailDrawer', () => {
       <AccountDetailDrawer open account={null} groups={[mockGroup]} onClose={vi.fn()} onCreate={vi.fn()} onSave={vi.fn()} />
     ))
 
-    // Wait for async fetch to populate IP
+    // Wait for async fetch to populate IP (defaults to IPv6)
     const ipInput = await screen.findByLabelText(/IP Address/)
-    expect(ipInput).toHaveValue('148.113.41.42')
-
-    // Switch to IPv6
     const ipTypeSelect = screen.getByLabelText('IP Type')
-    await userEvent.selectOptions(ipTypeSelect, 'ipv6')
+    expect(ipTypeSelect).toHaveValue('ipv6')
     expect(ipInput).toHaveValue('2402:1f00:8302:91e6:6d08:9249:eca8:8252')
+
+    // Switch to IPv4
+    await userEvent.selectOptions(ipTypeSelect, 'ipv4')
+    expect(ipInput).toHaveValue('148.113.41.42')
+  })
+
+  it('create mode, switching role from master to follower defaults to IPv6 when both IPv4 and IPv6 are available', async () => {
+    vi.spyOn(api, 'fetchAvailableProxyIPs').mockResolvedValue({
+      ipv4: [
+        {
+          ipAddress: '148.113.41.42',
+          ipType: 'ipv4',
+          host: 'dc46-mum-01.algoip.in',
+          port: 443,
+          validFrom: '',
+          validUntil: '',
+          plan: 'QUARTERLY',
+        },
+      ],
+      ipv6: [
+        {
+          ipAddress: '2402:1f00:8302:91e6:6d08:9249:eca8:8252',
+          ipType: 'ipv6',
+          host: 'dc46-mum-01.algoip.in',
+          port: 443,
+          validFrom: '',
+          validUntil: '',
+          plan: 'QUARTERLY',
+        },
+      ],
+    })
+
+    render(() => (
+      <AccountDetailDrawer open account={null} groups={[mockGroup]} initialRoleOverride="master" onClose={vi.fn()} onCreate={vi.fn()} onSave={vi.fn()} />
+    ))
+
+    const ipTypeSelect = screen.getByLabelText('IP Type')
+    expect(ipTypeSelect).toHaveValue('na')
+
+    await userEvent.selectOptions(screen.getByLabelText('Role'), 'follower')
+    expect(ipTypeSelect).toHaveValue('ipv6')
+    expect(screen.getByLabelText(/IP Address/)).toHaveValue('2402:1f00:8302:91e6:6d08:9249:eca8:8252')
   })
 
   it('create mode, role=master: shows NA option in IP Type and sets IP to empty', async () => {
@@ -698,7 +737,7 @@ describe('AccountDetailDrawer', () => {
 
     const ipInput = await screen.findByLabelText(/IP Address/)
     expect(ipInput).toHaveValue('')
-    expect(screen.getByText('No available IPV4 address in proxy pool.')).toBeInTheDocument()
+    expect(screen.getByText('No available IPV6 address in proxy pool.')).toBeInTheDocument()
   })
 
   it('shows full quota exhausted block state when global account quota is reached', async () => {
@@ -893,6 +932,74 @@ describe('AccountDetailDrawer', () => {
     })
     expect(onRoleSwitched).toHaveBeenCalled()
     expect(onClose).toHaveBeenCalled()
+  })
+
+  it('normalizes Angel One aliases in isCompatibleIP and does not leak kotak quota limits into Angel One', async () => {
+    expect(isCompatibleIP('Angel One', 'angelone')).toBe(true)
+    expect(isCompatibleIP('Angel One', 'angel')).toBe(true)
+    expect(isCompatibleIP('angel-one', 'angelone')).toBe(true)
+    expect(isCompatibleIP('angel_one', 'angelone')).toBe(true)
+
+    render(() => (
+      <AccountDetailDrawer
+        open
+        account={null}
+        groups={[mockGroup]}
+        existingAccounts={[]}
+        maxAccounts={5}
+        brokerLimits={{ kite: 2, kotak: 3, general: 0 }}
+        onClose={vi.fn()}
+        onCreate={vi.fn()}
+        onSave={vi.fn()}
+      />
+    ))
+
+    await userEvent.selectOptions(screen.getByLabelText('Broker'), 'angelone')
+
+    expect(screen.getByText(/Account quota for Angel One is exhausted \(0 accounts used\)/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Account Quota Exhausted/i })).toBeDisabled()
+  })
+
+  it('create mode, broker=angelone: hides API Secret, renders Angel One Client Code and SmartAPI API Key, submits without apiSecret', async () => {
+    const onCreate = vi.fn().mockResolvedValue(undefined)
+    render(() => (
+      <AccountDetailDrawer
+        open
+        account={null}
+        groups={[mockGroup]}
+        existingAccounts={[]}
+        onClose={vi.fn()}
+        onCreate={onCreate}
+        onSave={vi.fn()}
+      />
+    ))
+
+    await userEvent.selectOptions(screen.getByLabelText('Broker'), 'angelone')
+    await userEvent.selectOptions(screen.getByLabelText('Role'), 'master')
+
+    expect(screen.getByLabelText('Angel One Client Code')).toBeInTheDocument()
+    expect(screen.getByLabelText('SmartAPI API Key')).toBeInTheDocument()
+    expect(screen.getByLabelText('Password / PIN (Angel One)')).toBeInTheDocument()
+    expect(screen.getByLabelText('TOTP Secret Key')).toBeInTheDocument()
+    expect(screen.queryByLabelText(/SmartAPI Secret Key/i)).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('API Secret')).not.toBeInTheDocument()
+
+    await userEvent.type(screen.getByLabelText('Angel One Client Code'), 'AACO656514')
+    await userEvent.type(screen.getByLabelText('SmartAPI API Key'), 'eQm424m9')
+    await userEvent.type(screen.getByLabelText('Password / PIN (Angel One)'), '1206')
+    await userEvent.type(screen.getByLabelText('TOTP Secret Key'), 'OBU7SY4CRFJ34GPQVUBWDPNOZI')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(onCreate).toHaveBeenCalledWith({
+      name: 'AACO656514',
+      role: 'master',
+      broker: 'angelone',
+      brokerAccountId: 'AACO656514',
+      apiKey: 'eQm424m9',
+      password: '1206',
+      totpSecret: 'OBU7SY4CRFJ34GPQVUBWDPNOZI',
+    })
   })
 })
 

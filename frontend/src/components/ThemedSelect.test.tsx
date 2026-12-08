@@ -159,4 +159,22 @@ describe('ThemedSelect Component', () => {
     expect(updatedSpan).toHaveTextContent('Option One')
     expect(updatedSpan).toHaveStyle({ color: 'var(--color-text, #f0f0f2)' })
   })
+
+  it('elevates container z-index when open inside a label wrapper', async () => {
+    render(() => (
+      <label>
+        Broker
+        <ThemedSelect aria-label="Broker" value="opt1" options={options} onChange={vi.fn()} />
+      </label>
+    ))
+
+    const container = document.querySelector('.themed-select-container') as HTMLElement
+    expect(container).toHaveStyle({ 'z-index': 'auto' })
+
+    const trigger = screen.getByRole('button', { name: /Option One/ })
+    await userEvent.click(trigger)
+
+    expect(screen.getByRole('listbox')).toBeInTheDocument()
+    expect(container).toHaveStyle({ 'z-index': '1000' })
+  })
 })

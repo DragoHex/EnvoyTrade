@@ -111,6 +111,7 @@ export function ThemedSelect<T extends string = string>(props: ThemedSelectProps
         position: 'relative',
         width: '100%',
         'box-sizing': 'border-box',
+        'z-index': isOpen() ? 1000 : 'auto',
         ...(typeof props.style === 'object' ? props.style : {}),
       }}
     >
@@ -155,6 +156,7 @@ export function ThemedSelect<T extends string = string>(props: ThemedSelectProps
         aria-disabled={props.disabled}
         tabIndex={props.disabled ? -1 : 0}
         onClick={(e) => {
+          e.preventDefault()
           e.stopPropagation()
           if (props.disabled) return
           setIsOpen(!isOpen())
@@ -261,7 +263,7 @@ export function ThemedSelect<T extends string = string>(props: ThemedSelectProps
             top: 'calc(100% + 4px)',
             left: 0,
             right: 0,
-            'z-index': 50,
+            'z-index': 1001,
             background: 'var(--color-surface, #1a1c24)',
             border: '1px solid var(--color-border, #2a2c34)',
             'border-radius': '8px',
@@ -306,7 +308,7 @@ export function ThemedSelect<T extends string = string>(props: ThemedSelectProps
                     'margin-bottom': '2px',
                   }}
                   onMouseEnter={(e) => {
-                    if (!isSelected() && !opt.disabled) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.05)'
+                    if (!isSelected() && !opt.disabled) e.currentTarget.style.background = 'rgba(128, 128, 128, 0.12)'
                   }}
                   onMouseLeave={(e) => {
                     if (!isSelected() && !opt.disabled) e.currentTarget.style.background = 'transparent'
