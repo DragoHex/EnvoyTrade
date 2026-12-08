@@ -273,6 +273,20 @@ func TestAdaptiveRouter_NegativeAndEdgeCases(t *testing.T) {
 			t.Errorf("oversized body status = %d, want 400", rec.Code)
 		}
 	})
+
+	t.Run("Symmetric angelone to angel handler alias", func(t *testing.T) {
+		angelH := &recordHandler{}
+		router := callback.NewAdaptiveRouter()
+		router.Register("angel", angelH)
+
+		req := httptest.NewRequest(http.MethodPost, "/broker-callback?broker=angelone", bytes.NewBufferString(`{"orderid":"1"}`))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK || angelH.called != 1 {
+			t.Errorf("expected angelone to route to registered angel handler: code=%d called=%d", rec.Code, angelH.called)
+		}
+	})
 }
 
 func BenchmarkAdaptiveRouter_Fingerprint(b *testing.B) {

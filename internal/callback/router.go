@@ -63,6 +63,10 @@ func (r *AdaptiveRouter) getHandler(broker string) http.Handler {
 		return r.handlers["kotakneo"]
 	case "kotakneo":
 		return r.handlers["kotak"]
+	case "angel":
+		return r.handlers["angelone"]
+	case "angelone":
+		return r.handlers["angel"]
 	}
 	return nil
 }
