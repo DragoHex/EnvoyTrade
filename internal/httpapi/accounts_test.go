@@ -2050,6 +2050,7 @@ type inspectRegistrar struct {
 	skipSyncFlag []bool
 	err          error
 	onRegister   func(uuid.UUID)
+	onUnregister func(uuid.UUID)
 }
 
 func (r *inspectRegistrar) RegisterFollower(ctx context.Context, followerID uuid.UUID) error {
@@ -2064,7 +2065,11 @@ func (r *inspectRegistrar) RegisterFollower(ctx context.Context, followerID uuid
 	return r.err
 }
 
-func (r *inspectRegistrar) UnregisterFollower(uuid.UUID) {}
+func (r *inspectRegistrar) UnregisterFollower(id uuid.UUID) {
+	if r.onUnregister != nil {
+		r.onUnregister(id)
+	}
+}
 
 type cancelingTokenStore struct {
 	*stubStore
@@ -2244,6 +2249,359 @@ func TestPatchAccount_MultiFieldUpdate_RegistersFollowerOnceAfterEvict(t *testin
 	}
 	want := []string{"evict:" + followerID.String(), "register:" + followerID.String()}
 	if len(events) != 2 || events[0] != want[0] || events[1] != want[1] {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+}
+
+func TestPatchAccount_EvictsBeforeRegisterFollower_OnCredentialsChange(t *testing.T) {
+	t.Setenv("ENCRYPTION_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+	}{
+		{name: "apiKey change", payload: map[string]any{"apiKey": "new-api-key"}},
+		{name: "apiSecret change", payload: map[string]any{"apiSecret": "new-api-secret"}},
+		{name: "password change", payload: map[string]any{"password": "new-password"}},
+		{name: "totpSecret change", payload: map[string]any{"totpSecret": "JBSWY3DPEHPK3PXP"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			followerID := uuid.New()
+			store := &stubStore{accountRoles: map[uuid.UUID]string{followerID: "follower"}}
+			var events []string
+			registrar := &inspectRegistrar{
+				onRegister: func(id uuid.UUID) {
+					events = append(events, "register:"+id.String())
+				},
+			}
+			evicter := &orderedEvicter{events: &events}
+			r := httpapi.NewRouter(store, &stubActionEngine{},
+				httpapi.WithFollowerRegistrar(registrar),
+				httpapi.WithBrokerEvicter(evicter),
+			)
+
+			body, _ := json.Marshal(tc.payload)
+			req := httptest.NewRequest(http.MethodPatch, "/api/v1/accounts/"+followerID.String(), bytes.NewReader(body))
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+			}
+			want := []string{"evict:" + followerID.String(), "register:" + followerID.String()}
+			if len(events) != 2 || events[0] != want[0] || events[1] != want[1] {
+				t.Fatalf("events = %v, want %v", events, want)
+			}
+		})
+	}
+}
+
+func TestPatchAccount_EvictsBeforeRegisterFollower_OnDhanJWT(t *testing.T) {
+	followerID := uuid.New()
+	store := &stubStore{
+		accountRoles: map[uuid.UUID]string{followerID: "follower"},
+		accounts: []domain.Account{
+			{ID: followerID, Broker: "dhan", BrokerAccountID: "1100001234", Role: "follower", Active: true},
+		},
+	}
+	var events []string
+	registrar := &inspectRegistrar{
+		onRegister: func(id uuid.UUID) {
+			events = append(events, "register:"+id.String())
+		},
+	}
+	evicter := &orderedEvicter{events: &events}
+	r := httpapi.NewRouter(store, &stubActionEngine{},
+		httpapi.WithFollowerRegistrar(registrar),
+		httpapi.WithBrokerEvicter(evicter),
+	)
+
+	jwt := makeTestDhanJWT("1100001234", time.Now().Add(12*time.Hour))
+	body, _ := json.Marshal(map[string]any{"accessToken": jwt})
+	req := httptest.NewRequest(http.MethodPatch, "/api/v1/accounts/"+followerID.String(), bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	want := []string{"evict:" + followerID.String(), "register:" + followerID.String()}
+	if len(events) != 2 || events[0] != want[0] || events[1] != want[1] {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+}
+
+func TestSwitchAccountRole_MasterToFollower_WithIP_EvictsBeforeRegisterFollower(t *testing.T) {
+	accID := uuid.New()
+	store := &stubStore{
+		accountRoles: map[uuid.UUID]string{accID: "master"},
+		accounts: []domain.Account{
+			{ID: accID, Broker: "dhan", BrokerAccountID: "1100001234", Role: "master", Active: true},
+		},
+		switchRoleResult: &domain.SwitchAccountRoleResult{
+			PreviousRole: "master",
+			NewRole:      "follower",
+			Active:       true,
+			HadIP:        "",
+			NewIP:        "2402:1f00::1",
+		},
+	}
+	var events []string
+	registrar := &inspectRegistrar{
+		onRegister: func(id uuid.UUID) {
+			events = append(events, "register:"+id.String())
+		},
+	}
+	evicter := &orderedEvicter{events: &events}
+	r := httpapi.NewRouter(store, &stubActionEngine{},
+		httpapi.WithFollowerRegistrar(registrar),
+		httpapi.WithBrokerEvicter(evicter),
+	)
+
+	body, _ := json.Marshal(map[string]any{
+		"targetRole": "follower",
+		"groupId":    uuid.New().String(),
+		"ip":         "2402:1f00::1",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/accounts/"+accID.String()+"/switch-role", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	want := []string{"evict:" + accID.String(), "register:" + accID.String()}
+	if len(events) != 2 || events[0] != want[0] || events[1] != want[1] {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+}
+
+func TestPatchAccount_Master_CredentialsOrTokenUpdate_EvictsWithoutRegisterFollower(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+	}{
+		{name: "master accessToken", payload: map[string]any{"accessToken": "kite-tok"}},
+		{name: "master apiKey", payload: map[string]any{"apiKey": "kite-key"}},
+		{name: "master ip clear", payload: map[string]any{"ip": ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			masterID := uuid.New()
+			store := &stubStore{
+				accountRoles: map[uuid.UUID]string{masterID: "master"},
+				accounts: []domain.Account{
+					{ID: masterID, Broker: "kite", BrokerAccountID: "AB1234", Role: "master", Active: true},
+				},
+			}
+			var events []string
+			registrar := &inspectRegistrar{
+				onRegister: func(id uuid.UUID) {
+					events = append(events, "register:"+id.String())
+				},
+			}
+			evicter := &orderedEvicter{events: &events}
+			r := httpapi.NewRouter(store, &stubActionEngine{},
+				httpapi.WithFollowerRegistrar(registrar),
+				httpapi.WithBrokerEvicter(evicter),
+			)
+
+			body, _ := json.Marshal(tc.payload)
+			req := httptest.NewRequest(http.MethodPatch, "/api/v1/accounts/"+masterID.String(), bytes.NewReader(body))
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+			}
+			want := []string{"evict:" + masterID.String()}
+			if len(events) != 1 || events[0] != want[0] {
+				t.Fatalf("events = %v, want %v", events, want)
+			}
+		})
+	}
+}
+
+func TestPatchAccount_InvalidDhanJWT_DoesNotEvictOrRegister(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{name: "malformed jwt", token: "not-a-jwt"},
+		{name: "wrong client id", token: makeTestDhanJWT("9999999999", time.Now().Add(time.Hour))},
+		{name: "expired jwt", token: makeTestDhanJWT("1100001234", time.Now().Add(-time.Hour))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			followerID := uuid.New()
+			store := &stubStore{
+				accountRoles: map[uuid.UUID]string{followerID: "follower"},
+				accounts: []domain.Account{
+					{ID: followerID, Broker: "dhan", BrokerAccountID: "1100001234", Role: "follower", Active: true},
+				},
+			}
+			var events []string
+			registrar := &inspectRegistrar{
+				onRegister: func(id uuid.UUID) {
+					events = append(events, "register:"+id.String())
+				},
+			}
+			evicter := &orderedEvicter{events: &events}
+			r := httpapi.NewRouter(store, &stubActionEngine{},
+				httpapi.WithFollowerRegistrar(registrar),
+				httpapi.WithBrokerEvicter(evicter),
+			)
+
+			body, _ := json.Marshal(map[string]any{"accessToken": tc.token})
+			req := httptest.NewRequest(http.MethodPatch, "/api/v1/accounts/"+followerID.String(), bytes.NewReader(body))
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body=%s", w.Code, w.Body.String())
+			}
+			if len(events) != 0 {
+				t.Fatalf("events = %v, want none on invalid JWT", events)
+			}
+		})
+	}
+}
+
+func TestPatchAccount_NameOnly_DoesNotEvictOrRegister(t *testing.T) {
+	followerID := uuid.New()
+	store := &stubStore{accountRoles: map[uuid.UUID]string{followerID: "follower"}}
+	var events []string
+	registrar := &inspectRegistrar{
+		onRegister: func(id uuid.UUID) {
+			events = append(events, "register:"+id.String())
+		},
+	}
+	evicter := &orderedEvicter{events: &events}
+	r := httpapi.NewRouter(store, &stubActionEngine{},
+		httpapi.WithFollowerRegistrar(registrar),
+		httpapi.WithBrokerEvicter(evicter),
+	)
+
+	body, _ := json.Marshal(map[string]any{"name": "Renamed Follower"})
+	req := httptest.NewRequest(http.MethodPatch, "/api/v1/accounts/"+followerID.String(), bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	if len(events) != 0 {
+		t.Fatalf("events = %v, want none on name-only update", events)
+	}
+}
+
+func TestPatchAccount_DeactivateOrDisableWithCredentialUpdate_DoesNotRegisterFollower(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+	}{
+		{name: "active=false with accessToken", payload: map[string]any{"active": false, "accessToken": "tok-new"}},
+		{name: "enabled=false with accessToken", payload: map[string]any{"enabled": false, "accessToken": "tok-new"}},
+		{name: "active=false with apiKey", payload: map[string]any{"active": false, "apiKey": "key-new"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			followerID := uuid.New()
+			store := &stubStore{accountRoles: map[uuid.UUID]string{followerID: "follower"}}
+			var events []string
+			registrar := &inspectRegistrar{
+				onRegister: func(id uuid.UUID) {
+					events = append(events, "register:"+id.String())
+				},
+				onUnregister: func(id uuid.UUID) {
+					events = append(events, "unregister:"+id.String())
+				},
+			}
+			evicter := &orderedEvicter{events: &events}
+			r := httpapi.NewRouter(store, &stubActionEngine{},
+				httpapi.WithFollowerRegistrar(registrar),
+				httpapi.WithBrokerEvicter(evicter),
+			)
+
+			body, _ := json.Marshal(tc.payload)
+			req := httptest.NewRequest(http.MethodPatch, "/api/v1/accounts/"+followerID.String(), bytes.NewReader(body))
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+			}
+			for _, ev := range events {
+				if strings.HasPrefix(ev, "register:") {
+					t.Fatalf("must not re-register deactivated/disabled follower, events = %v", events)
+				}
+			}
+			if len(registrar.calls) != 0 {
+				t.Fatalf("RegisterFollower called %d times, want 0", len(registrar.calls))
+			}
+		})
+	}
+}
+
+func TestPatchAccount_NilEvicter_StillRegistersFollower(t *testing.T) {
+	followerID := uuid.New()
+	store := &stubStore{accountRoles: map[uuid.UUID]string{followerID: "follower"}}
+	registrar := &inspectRegistrar{}
+	r := httpapi.NewRouter(store, &stubActionEngine{},
+		httpapi.WithFollowerRegistrar(registrar),
+	)
+
+	body, _ := json.Marshal(map[string]any{"apiKey": "key-no-evicter"})
+	req := httptest.NewRequest(http.MethodPatch, "/api/v1/accounts/"+followerID.String(), bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	if len(registrar.calls) != 1 || registrar.calls[0] != followerID {
+		t.Fatalf("RegisterFollower calls = %v, want [%v]", registrar.calls, followerID)
+	}
+}
+
+func TestSwitchAccountRole_MasterToFollower_InactiveWithIP_EvictsWithoutRegisterFollower(t *testing.T) {
+	accID := uuid.New()
+	store := &stubStore{
+		accountRoles: map[uuid.UUID]string{accID: "master"},
+		accounts: []domain.Account{
+			{ID: accID, Broker: "kite", BrokerAccountID: "AB1234", Role: "master", Active: false},
+		},
+		switchRoleResult: &domain.SwitchAccountRoleResult{
+			PreviousRole: "master",
+			NewRole:      "follower",
+			Active:       false,
+			HadIP:        "",
+			NewIP:        "2402:1f00::1",
+		},
+	}
+	var events []string
+	registrar := &inspectRegistrar{
+		onRegister: func(id uuid.UUID) {
+			events = append(events, "register:"+id.String())
+		},
+	}
+	evicter := &orderedEvicter{events: &events}
+	r := httpapi.NewRouter(store, &stubActionEngine{},
+		httpapi.WithFollowerRegistrar(registrar),
+		httpapi.WithBrokerEvicter(evicter),
+	)
+
+	body, _ := json.Marshal(map[string]any{
+		"targetRole": "follower",
+		"groupId":    uuid.New().String(),
+		"ip":         "2402:1f00::1",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/accounts/"+accID.String()+"/switch-role", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	want := []string{"evict:" + accID.String()}
+	if len(events) != 1 || events[0] != want[0] {
 		t.Fatalf("events = %v, want %v", events, want)
 	}
 }

@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,6 +22,7 @@ import (
 	"envoytrade/internal/broker"
 	"envoytrade/internal/dhan"
 	"envoytrade/internal/domain"
+	"envoytrade/internal/httpapi"
 	"envoytrade/internal/instrument"
 	"envoytrade/internal/kite"
 	"envoytrade/internal/kite/fake"
@@ -1581,6 +1585,233 @@ func TestDispatchTokenRefreshedAsync_StoreOrRegistrarError_DoesNotPanicOrLeak(t 
 	case <-done:
 	case <-time.After(1 * time.Second):
 		t.Fatal("expected async dispatcher to recover from panic and finish")
+	}
+}
+
+type testbrokerPatchStore struct {
+	httpapi.Store
+	mu   sync.Mutex
+	acc  domain.AccountAuthInfo
+	role string
+}
+
+func (s *testbrokerPatchStore) BypassAuth() bool { return true }
+
+func (s *testbrokerPatchStore) AccountAuthInfo(_ context.Context, id uuid.UUID) (domain.AccountAuthInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.acc.ID != id {
+		return domain.AccountAuthInfo{}, domain.ErrNotFound
+	}
+	return s.acc, nil
+}
+
+func (s *testbrokerPatchStore) ProxyIPByAddress(_ context.Context, addr string) (domain.ProxyIP, error) {
+	return domain.ProxyIP{IPAddress: addr, Host: "proxy.local", Port: 443}, nil
+}
+
+func (s *testbrokerPatchStore) Accounts(_ context.Context, ids []uuid.UUID) ([]domain.Account, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range ids {
+		if id == s.acc.ID {
+			return []domain.Account{{
+				ID:     s.acc.ID,
+				Role:   s.role,
+				Broker: s.acc.Broker,
+				Active: true,
+			}}, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *testbrokerPatchStore) AccountRole(_ context.Context, id uuid.UUID) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.acc.ID != id {
+		return "", domain.ErrNotFound
+	}
+	return s.role, nil
+}
+
+func (s *testbrokerPatchStore) SetAccountAccessToken(_ context.Context, id uuid.UUID, token string, _ *time.Time, authStatus, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.acc.ID != id {
+		return domain.ErrNotFound
+	}
+	s.acc.AccessToken = token
+	s.acc.AuthStatus = authStatus
+	return nil
+}
+
+func (s *testbrokerPatchStore) SetAccountAPIKey(_ context.Context, id uuid.UUID, apiKey string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.acc.ID != id {
+		return domain.ErrNotFound
+	}
+	s.acc.ApiKey = apiKey
+	return nil
+}
+
+type recordingWorkerStore struct {
+	mu     sync.Mutex
+	placed chan string
+	failed chan string
+}
+
+func (r *recordingWorkerStore) UpdateFollowerOrderPlaced(_ context.Context, _ int64, brokerOrderID string, _ int) error {
+	r.placed <- brokerOrderID
+	return nil
+}
+
+func (r *recordingWorkerStore) UpdateFollowerOrderFailed(_ context.Context, _ int64, reason, _ string) error {
+	r.failed <- reason
+	return nil
+}
+
+func (r *recordingWorkerStore) AppendOrderEvent(_ context.Context, _ domain.OrderEvent) error {
+	return nil
+}
+
+func TestTestBroker_WorkerPoolUsesUpdatedTokenAndAPIKeyAfterPatch(t *testing.T) {
+	var authMu sync.Mutex
+	var authHeaders []string
+	var expectedAuth string
+
+	tbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		authMu.Lock()
+		authHeaders = append(authHeaders, auth)
+		want := expectedAuth
+		authMu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if auth != want {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"status":"error","message":"Invalid Token","error_type":"TokenException"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"success","data":{"order_id":"TB-ORD-1"}}`))
+	}))
+	defer tbSrv.Close()
+	t.Setenv("TESTBROKER_URL", tbSrv.URL)
+
+	fid := uuid.New()
+	store := &testbrokerPatchStore{
+		role: "follower",
+		acc: domain.AccountAuthInfo{
+			ID:          fid,
+			Role:        "follower",
+			Broker:      "testbroker",
+			ApiKey:      "old-key",
+			AccessToken: "old-token",
+			AuthStatus:  "authenticated",
+			IPAddress:   "192.168.1.50",
+		},
+	}
+
+	resolver := setupTestResolver(store)
+	accountPool := broker.NewAccountPool(resolver)
+	workerPool := worker.NewPool()
+	defer workerPool.Shutdown()
+
+	wStore := &recordingWorkerStore{
+		placed: make(chan string, 4),
+		failed: make(chan string, 4),
+	}
+	registrar := &workerFollowerRegistrar{
+		pool:     workerPool,
+		resolver: accountPool,
+		store:    &mockWorkerStore{},
+		logger:   slog.Default(),
+	}
+	// Initial registration caches old-key:old-token in AccountPool and workerPool.
+	if err := registrar.RegisterFollower(context.Background(), fid); err != nil {
+		t.Fatalf("initial RegisterFollower failed: %v", err)
+	}
+	// Swap workerStore on registrar so placed/failed events are captured cleanly via re-register:
+	registrar.store = wStore
+
+	router := httpapi.NewRouter(store, nil,
+		httpapi.WithFollowerRegistrar(registrar),
+		httpapi.WithBrokerEvicter(accountPool),
+	)
+
+	// 1. Update accessToken via PATCH -> workerPool must use new-token (not cached old-token).
+	authMu.Lock()
+	expectedAuth = "token old-key:new-token"
+	authMu.Unlock()
+
+	body1, _ := json.Marshal(map[string]any{"accessToken": "new-token"})
+	req1 := httptest.NewRequest(http.MethodPatch, "/api/v1/accounts/"+fid.String(), bytes.NewReader(body1))
+	w1 := httptest.NewRecorder()
+	router.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("PATCH accessToken status = %d, want 200; body=%s", w1.Code, w1.Body.String())
+	}
+
+	if !workerPool.Dispatch(fid, domain.Job{
+		FollowerOrderID: 1,
+		FollowerID:      fid,
+		Exchange:        "NSE",
+		Tradingsymbol:   "RELIANCE",
+		TransactionType: "BUY",
+		OrderType:       "MARKET",
+		Product:         "MIS",
+		Quantity:        1,
+		IdempotencyTag:  "tag-1",
+	}) {
+		t.Fatal("Dispatch 1 returned false")
+	}
+	select {
+	case oid := <-wStore.placed:
+		if oid != "TB-ORD-1" {
+			t.Fatalf("placed order id = %q, want TB-ORD-1", oid)
+		}
+	case reason := <-wStore.failed:
+		t.Fatalf("order 1 failed unexpectedly after accessToken PATCH: %s", reason)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for order 1")
+	}
+
+	// 2. Update apiKey via PATCH -> workerPool must re-register with new-key (not cached old-key).
+	authMu.Lock()
+	expectedAuth = "token new-key:new-token"
+	authMu.Unlock()
+
+	body2, _ := json.Marshal(map[string]any{"apiKey": "new-key"})
+	req2 := httptest.NewRequest(http.MethodPatch, "/api/v1/accounts/"+fid.String(), bytes.NewReader(body2))
+	w2 := httptest.NewRecorder()
+	router.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("PATCH apiKey status = %d, want 200; body=%s", w2.Code, w2.Body.String())
+	}
+
+	if !workerPool.Dispatch(fid, domain.Job{
+		FollowerOrderID: 2,
+		FollowerID:      fid,
+		Exchange:        "NSE",
+		Tradingsymbol:   "RELIANCE",
+		TransactionType: "BUY",
+		OrderType:       "MARKET",
+		Product:         "MIS",
+		Quantity:        1,
+		IdempotencyTag:  "tag-2",
+	}) {
+		t.Fatal("Dispatch 2 returned false")
+	}
+	select {
+	case oid := <-wStore.placed:
+		if oid != "TB-ORD-1" {
+			t.Fatalf("placed order id = %q, want TB-ORD-1", oid)
+		}
+	case reason := <-wStore.failed:
+		t.Fatalf("order 2 failed unexpectedly after apiKey PATCH: %s", reason)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for order 2")
 	}
 }
 
