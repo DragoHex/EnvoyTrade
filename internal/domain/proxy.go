@@ -385,6 +385,8 @@ func NormalizeWhitelistedBrokers(raw string) string {
 			normalized = append(normalized, "TestBroker")
 		case "kotak", "kotakneo", "kotak_neo", "kotak-neo", "kotak neo":
 			normalized = append(normalized, "Kotak")
+		case "angel", "angelone", "angel_one", "angel-one", "angel one":
+			normalized = append(normalized, "AngelOne")
 		default:
 			normalized = append(normalized, item)
 		}
@@ -405,6 +407,8 @@ func (p ProxyIP) MatchesBroker(broker string) bool {
 		target = "testbroker"
 	} else if target == "kotakneo" || target == "kotak_neo" || target == "kotak-neo" || target == "kotak neo" {
 		target = "kotak"
+	} else if target == "angel" || target == "angel_one" || target == "angel-one" || target == "angel one" {
+		target = "angelone"
 	}
 
 	parts := strings.Split(p.WhitelistedBrokers, ",")
@@ -416,6 +420,8 @@ func (p ProxyIP) MatchesBroker(broker string) bool {
 			cand = "testbroker"
 		} else if cand == "kotakneo" || cand == "kotak_neo" || cand == "kotak-neo" || cand == "kotak neo" {
 			cand = "kotak"
+		} else if cand == "angel" || cand == "angel_one" || cand == "angel-one" || cand == "angel one" {
+			cand = "angelone"
 		}
 		if cand == target {
 			return true

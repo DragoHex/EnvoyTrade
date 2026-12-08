@@ -390,6 +390,19 @@ func TestProxyIP_MatchesBroker(t *testing.T) {
 	if !pEmpty.MatchesBroker("kotakneo") {
 		t.Errorf("pEmpty should match 'kotakneo'")
 	}
+
+	pAngel := domain.ProxyIP{WhitelistedBrokers: "AngelOne"}
+	for _, b := range []string{"angelone", "angel", "angel_one", "angel-one", "Angel One"} {
+		if !pAngel.MatchesBroker(b) {
+			t.Errorf("pAngel should match %q", b)
+		}
+	}
+	if pAngel.MatchesBroker("dhan") {
+		t.Errorf("pAngel should NOT match 'dhan'")
+	}
+	if got := domain.NormalizeWhitelistedBrokers("angel, angel-one"); got != "AngelOne, AngelOne" {
+		t.Errorf("NormalizeWhitelistedBrokers = %q, want 'AngelOne, AngelOne'", got)
+	}
 }
 
 func TestProxyIP_BrokerPriority(t *testing.T) {

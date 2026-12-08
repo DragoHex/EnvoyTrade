@@ -1100,7 +1100,7 @@ func (s *Store) BrokerScripDetails(ctx context.Context) (map[string]domain.Broke
 	}
 
 	// Ensure all standard brokers are represented even if 0 rows exist in DB
-	for _, expectedBroker := range []string{"kite", "dhan", "kotakneo"} {
+	for _, expectedBroker := range []string{"kite", "dhan", "kotakneo", "angelone"} {
 		if _, exists := details[expectedBroker]; !exists {
 			details[expectedBroker] = domain.BrokerScripStatus{
 				Broker: expectedBroker,
