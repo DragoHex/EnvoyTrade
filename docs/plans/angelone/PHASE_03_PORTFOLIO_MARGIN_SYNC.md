@@ -1,58 +1,65 @@
 # Phase 3: Portfolio & Margin Synchronization
 
-This document specifies Phase 3 of the Angel One SmartAPI integration for EnvoyTrade.
+This document specifies Phase 3 of the Angel One SmartAPI integration for EnvoyTrade (`internal/angelone/sync.go`).
 
 ---
 
 ## 1. Scope & Objective
-Synchronize client positions, demat holdings, and real-time margin/collateral balances from Angel One to EnvoyTrade's database, updating account status transitions and providing real-time portfolio tracking for the dashboard.
+
+Synchronize Angel One client positions, demat holdings, and RMS margin limits into PostgreSQL cleanly using `goangelone v0.2.0`'s decimal-safe models, wrapped with `DebouncedSyncer` (`500ms` debounce, `20s` timeout, `45s` staleness), transparent re-authentication on `ErrAuthExpired`, and strict state preservation when `ErrBrokerUnreachable` occurs.
 
 ---
 
 ## 2. Synchronization Architecture (`PortfolioSyncer`)
 
 ### 2.1 Normalized Domain Mappings
-`internal/angelone/sync.go` implements portfolio synchronization:
-- **Positions** (`client.GetPositions`):
-  - Maps to `domain.PositionSyncParam`
-  - Calculates net quantity, buy price, sell price, unrealized/realized P&L, and MTM.
-- **Holdings** (`client.GetHoldings`):
-  - Maps to `domain.HoldingSyncParam`
-  - Normalizes `Tradingsymbol`, `SellableQuantity` (from `AuthorisedQuantity` / `Quantity`), and `BuyAveragePrice`.
-- **Margins & Limits** (`client.GetUserMargins`):
-  - Maps `RMSLimit` to `domain.MarginSyncParam`:
-    - `AvailableCash`: `rms.AvailableCash`
-    - `AvailableMargin`: `rms.AvailableMargin`
-    - `RealizedPnl`: `rms.M2MRealized`
-    - `TotalMtm`: `rms.M2MRealized + rms.M2MUnrealized`
-    - `AccountValue`: `rms.Net`
-    - `Status`: `"online"`
+`internal/angelone/sync.go` implements `SyncAccountPortfolio(ctx context.Context, accountID uuid.UUID) error`:
+1. **Session Bootstrap:** Loads `AccountAuthInfo` and `ProxyIPByAddress`. Deserializes `SessionJSON`; checks missing/empty `JWTToken` or expired `TokenExpiresAt`. If stale and `Renewer != nil`, invokes `Renewer.RenewAccount(ctx, accountID)` + `OnTokenRefreshed` once before querying APIs.
+2. **Positions (`client.GetPositions`):**
+   - Computes portfolio totals using `models.CalculatePositionMetrics(positions)` (`RealizedPnL`, `TotalMTM`).
+   - Maps each `models.Position` using `v0.2.0` helpers:
+     - `Quantity`: `int(p.NetQuantity())` (CF + Day net)
+     - `BuyQuantity`: `int(p.TotalBuyQty())`
+     - `SellQuantity`: `int(p.TotalSellQty())`
+     - `BuyPrice`: `p.AverageBuyPrice()`
+     - `SellPrice`: `p.AverageSellPrice()`
+     - `Ltp`: `p.LTP`
+     - `Mtm`: `p.Pnl` (`Realised + Unrealised` fallback from metrics)
+     - `Pnl`: `p.RealizedPnL()`
+     - `Product`: normalized (`DELIVERY`->`CNC`, `INTRADAY`->`MIS`, `CARRYFORWARD`/`MARGIN`->`NRML`)
+3. **Holdings (`client.GetHoldings`):**
+   - `models.Holding` in `v0.2.0` uses `decimal.Decimal` for `Quantity`, `AuthorisedQuantity`, `T1Quantity`, `AveragePrice`, `LTP`, and `ProfitAndLoss` — safely decoding fractional ETF/SGB holdings (`"12.500"`).
+   - Maps `Quantity`, `AuthorisedQuantity` (or `Quantity` fallback when EDIS field is zero/omitted) to `domain.HoldingSyncParam`, preserving full precision.
+4. **Margins & RMS Limits (`client.GetUserMargins`):**
+   - Calls `client.GetUserMargins(ctx)` (`URIGetRMS`) -> `models.RMSLimit`:
+     - `AvailableCash`: `rms.AvailableCash`
+     - `AvailableMargin`: `rms.AvailableMargin`
+     - `Collateral`: `rms.Collateral`
+     - `RealizedPnl`: `rms.M2MRealized`
+     - `TotalMtm`: `rms.M2MRealized.Add(rms.M2MUnrealized)` (or `metrics.TotalMTM` if RMS omits M2M on weekends — verify live payload)
+     - `AccountValue`: `rms.Net` (fallback `rms.AvailableCash.Add(rms.Collateral)` if `Net` is zero with non-zero cash)
+     - `Status`: `"online"`
 
-### 2.2 Transparent Re-Authentication on 401
-If any portfolio query fails with `domain.ErrAuthExpired` (e.g. JWT token invalidated upstream):
-1. Syncer captures the auth expiration error.
-2. Invokes `Renewer` to refresh or re-authenticate the account via `RenewSession` / `HeadlessLogin`.
-3. Retries the portfolio synchronization pipeline once.
-4. If retry succeeds, updates database session tokens without failing the periodic sync routine.
+### 2.2 Transparent Re-Authentication & Failure Preservation Rules
+Applying Dhan and Kotak production hardening (`7b798b5`, `1de1719`, `ed8c8fb`):
+- **On `domain.ErrAuthExpired` (HTTP 401 / `AG8001–8003` / `AB8050–8051`):**
+  1. Invoke `Renewer.RenewAccount(ctx, accountID)` (deduplicated via `singleflight`).
+  2. Call `OnTokenRefreshed(ctx, accountID)` if registered (`accountPool.Evict` + ticker/worker refresh).
+  3. Reload fresh session and retry `SyncAccountPortfolio` once.
+  4. Only if credentialed login/renewal fails with confirmed `ErrAuthExpired` does `sync.go` mark `auth_status = "unauthenticated"` and clear `access_token`.
+- **On `domain.ErrBrokerUnreachable` (timeout, proxy 502/503, upstream 5xx):**
+  - Return wrapped `domain.ErrBrokerUnreachable` immediately.
+  - **NEVER** wipe `accounts.access_token`, **NEVER** overwrite `accounts.status = 'error'`, and **NEVER** erase existing synced positions/holdings/margins!
 
-### 2.3 Account Status Transitions
-- **On Success**:
-  - `accounts.status` &rarr; `"active"`
-  - `accounts.auth_status` &rarr; `"authenticated"`
-  - `accounts.auth_error` &rarr; `""` (cleared)
-  - `accounts.token_expires_at` &rarr; refreshed to next `06:00:00 AM IST`
-- **On Auth Failure** (after retry):
-  - `accounts.status` &rarr; `"error"`
-  - `accounts.auth_status` &rarr; `"unauthenticated"`
-  - `accounts.auth_error` &rarr; recorded with error description
+### 2.3 Account Status Transitions on Sync Success
+- `SetAccountAccessToken(ctx, accountID, existingTokenRaw, existingExpiry, "authenticated", "")` ensures `accounts.status = 'active'`, `auth_status = 'authenticated'`, and `auth_error = ''` without mutating token values unnecessarily if already current (or updates `token_expires_at` from JWT `exp` / `NextAngelExpiry`).
 
 ---
 
-## 3. Implementation Details
+## 3. Deliverables
 
-### 3.1 New Files
-- `internal/angelone/sync.go`: `PortfolioSyncer` struct, `SyncAccountPortfolio`, normalizers, and transparent re-auth retry logic.
-- `internal/angelone/sync_test.go`: Pure TDD unit test suite.
+- `internal/angelone/sync.go`: `PortfolioSyncer`, `SyncAccountPortfolio`, position/holding/RMS normalizers, safe failure handlers.
+- `internal/angelone/sync_test.go`: TDD unit tests with mock `SyncAPI` & `PortfolioStore`.
 
 ---
 
@@ -60,10 +67,9 @@ If any portfolio query fails with `domain.ErrAuthExpired` (e.g. JWT token invali
 
 | Test Case | Scenario | Expected Behavior |
 |---|---|---|
-| `TestSync_Success` | Valid active session | Persists positions, holdings, margins; account marked `"active"`. |
-| `TestSync_PositionsEmpty` | Account with 0 open positions | Clears stale positions in database without error. |
-| `TestSync_HoldingsMapping` | Demat holdings returned | Maps sellable quantities and average buy prices accurately. |
-| `TestSync_MarginsCalculation` | RMS limits with realized & unrealized MTM | Accurately maps `AvailableCash`, `AvailableMargin`, and `TotalMtm`. |
-| `TestSync_TransparentReAuth` | SmartAPI returns 401 on first call | Refreshes session via renewer and succeeds on retry. |
-| `TestSync_TerminalAuthFailure` | Re-auth fails after invalid credentials | Sets `auth_status = "unauthenticated"` and logs error. |
-| `TestSync_UnreachableBroker` | Network connection drop | Returns `domain.ErrBrokerUnreachable` without clobbering existing DB data. |
+| `TestSync_Success` | Valid positions, fractional holdings (`12.5`), RMS limits | Persists normalized `PositionSyncParam`, `HoldingSyncParam`, `MarginSyncParam`; marks `auth_status = "authenticated"`. |
+| `TestSync_EmptyPositionsAndHoldings` | Account with 0 positions/holdings | Clears stale DB rows cleanly without error. |
+| `TestSync_TransparentReAuthOn401` | `GetPositions` returns `AG8002` / 401 | Triggers `Renewer.RenewAccount` + `OnTokenRefreshed`, retries once, succeeds. |
+| `TestSync_AuthFailureMarksUnauthenticated` | Renewal fails with bad PIN (`AB1010`) | Sets `auth_status = "unauthenticated"`, clears token, sanitizes error. |
+| `TestSync_UnreachablePreservesTokenAndStatus` | Proxy tunnel failure / `502` on RMS call | Returns `ErrBrokerUnreachable`; `SetAccountAccessToken` NOT called with empty token; prior status preserved. |
+| `TestSync_CFAndDayPositionMath` | Carry-forward + intraday qty & amounts | Weighted buy/sell avg price and realized P&L match exact `decimal.Decimal` math. |
