@@ -532,3 +532,136 @@ MCX,M,583041,OPTFUT,0,CRUDEOIL-17Nov2026-5000-PE,1.0,CRUDEOIL 17 NOV 5000 PUT,20
 		t.Error("expected onComplete callback to be called")
 	}
 }
+
+func TestSyncDhan_CrossSegmentSameSecurityID(t *testing.T) {
+	csvData := `SEM_EXM_EXCH_ID,SEM_SEGMENT,SEM_SMST_SECURITY_ID,SEM_INSTRUMENT_NAME,SEM_EXPIRY_CODE,SEM_TRADING_SYMBOL,SEM_LOT_UNITS,SEM_CUSTOM_SYMBOL,SEM_EXPIRY_DATE,SEM_STRIKE_PRICE,SEM_OPTION_TYPE,SEM_TICK_SIZE,SEM_EXPIRY_FLAG,SEM_EXCH_INSTRUMENT_TYPE,SEM_SERIES,SM_SYMBOL_NAME
+NSE,D,132322,OPTSTK,0,IOC-Dec2026-140-PE,4875.0,IOC 29 DEC 140 PUT,2026-12-29 14:30:00,140.00000,PE,1.0000,M,OP,,
+NSE,M,132322,OPTFUT,0,SILVERM-23Jun2027-220500-CE,1.0,SILVERM 23 JUN 220500 CALL,2027-06-23 20:00:00,220500.00000,CE,50.0000,M,OPTFUT,1,SILVERM
+`
+	client := &mockHTTPClient{
+		responses: map[string]*http.Response{
+			"dhan": {
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewBufferString(csvData)),
+			},
+		},
+	}
+
+	store := &mockSyncerStore{}
+	syncer := NewSyncer(store, nil)
+	syncer.SetHTTPClient(client)
+	syncer.SetDhanURL("http://mock/dhan")
+
+	if err := syncer.SyncDhan(context.Background()); err != nil {
+		t.Fatalf("SyncDhan failed: %v", err)
+	}
+
+	if len(store.insertedInstruments) != 2 {
+		t.Fatalf("expected 2 inserted instruments, got %d", len(store.insertedInstruments))
+	}
+
+	seenTokens := make(map[int64]string)
+	bySymbol := make(map[string]domain.Instrument)
+	for _, ins := range store.insertedInstruments {
+		if ins.InstrumentToken < 1000000000000 || ins.InstrumentToken >= 2000000000000 {
+			t.Errorf("instrument %s token %d out of Dhan range [1e12, 2e12)", ins.Tradingsymbol, ins.InstrumentToken)
+		}
+		if prev, dup := seenTokens[ins.InstrumentToken]; dup {
+			t.Errorf("instrument_token collision %d between %s and %s", ins.InstrumentToken, prev, ins.Tradingsymbol)
+		}
+		seenTokens[ins.InstrumentToken] = ins.Tradingsymbol
+		bySymbol[ins.Tradingsymbol] = ins
+	}
+
+	ioc, ok := bySymbol["IOC-Dec2026-140-PE"]
+	if !ok || ioc.Exchange != "NFO" || ioc.ExchangeSegment != "NSE_FNO" || ioc.SecurityID != "132322" {
+		t.Errorf("unexpected NFO IOC instrument: %+v (found=%v)", ioc, ok)
+	}
+	silver, ok := bySymbol["SILVERM-23Jun2027-220500-CE"]
+	if !ok || silver.ExchangeSegment != "MCX_COMM" || silver.SecurityID != "132322" {
+		t.Errorf("unexpected MCX SILVERM instrument: %+v (found=%v)", silver, ok)
+	}
+}
+
+func TestSyncDhan_TokenCollisionAndBoundsEdgeCases(t *testing.T) {
+	tests := []struct {
+		name      string
+		csvRows   string
+		wantCount int
+	}{
+		{
+			name: "all segments sharing same security_id",
+			csvRows: `NSE,D,1001,OPTSTK,0,SYM-NFO,100,SYM NFO,2026-12-29 14:30:00,100,PE,0.05,M,OP,,
+BSE,D,1001,OPTSTK,0,SYM-BFO,100,SYM BFO,2026-12-31 15:30:00,100,PE,0.05,M,OPTSTK,,
+MCX,M,1001,OPTFUT,0,SYM-MCX,1,SYM MCX,2026-12-23 20:00:00,100,CE,1.0,M,OPTFUT,,
+NSE,C,1001,OPTCUR,0,SYM-NCUR,1,SYM NCUR,2026-12-29 12:30:00,85,CE,0.0025,M,OPTCUR,,
+BSE,C,1001,OPTCUR,0,SYM-BCUR,1,SYM BCUR,2026-12-31 12:30:00,85,CE,0.0025,M,OPTCUR,,
+NCDEX,X,1001,FUTCOM,0,SYM-OTHER,1,SYM OTHER,2026-12-29 14:30:00,0,,0.05,M,FUTCOM,,
+`,
+			wantCount: 6,
+		},
+		{
+			name: "negative zero and non-numeric security_id do not collide with valid ids",
+			csvRows: `NSE,D,ABC,OPTSTK,0,BAD-ALPHA,100,BAD ALPHA,2026-12-29 14:30:00,100,PE,0.05,M,OP,,
+NSE,D,0,OPTSTK,0,BAD-ZERO,100,BAD ZERO,2026-12-29 14:30:00,100,PE,0.05,M,OP,,
+NSE,D,-42,OPTSTK,0,BAD-NEG,100,BAD NEG,2026-12-29 14:30:00,100,PE,0.05,M,OP,,
+NSE,D,1,OPTSTK,0,VALID-1,100,VALID 1,2026-12-29 14:30:00,100,PE,0.05,M,OP,,
+NSE,D,2,OPTSTK,0,VALID-2,100,VALID 2,2026-12-29 14:30:00,100,PE,0.05,M,OP,,
+NSE,D,3,OPTSTK,0,VALID-3,100,VALID 3,2026-12-29 14:30:00,100,PE,0.05,M,OP,,
+`,
+			wantCount: 6,
+		},
+		{
+			name: "same-segment duplicate security_id preserves both rows",
+			csvRows: `NSE,D,132322,OPTSTK,0,CONTRACT-A,100,CONTRACT A,2026-12-29 14:30:00,100,PE,0.05,M,OP,,
+NSE,D,132322,OPTSTK,0,CONTRACT-B,100,CONTRACT B,2026-12-29 14:30:00,100,CE,0.05,M,OP,,
+`,
+			wantCount: 2,
+		},
+		{
+			name: "security_id >= 1e11 does not overflow bucket or exceed 2e12",
+			csvRows: `NSE,D,100000000001,OPTSTK,0,OVERFLOW-1,100,OVERFLOW 1,2026-12-29 14:30:00,100,PE,0.05,M,OP,,
+BSE,D,1,OPTSTK,0,NORMAL-BFO,100,NORMAL BFO,2026-12-31 15:30:00,100,PE,0.05,M,OPTSTK,,
+NSE,D,1000000000001,OPTSTK,0,OVERFLOW-2,100,OVERFLOW 2,2026-12-29 14:30:00,100,CE,0.05,M,OP,,
+`,
+			wantCount: 3,
+		},
+	}
+
+	const header = "SEM_EXM_EXCH_ID,SEM_SEGMENT,SEM_SMST_SECURITY_ID,SEM_INSTRUMENT_NAME,SEM_EXPIRY_CODE,SEM_TRADING_SYMBOL,SEM_LOT_UNITS,SEM_CUSTOM_SYMBOL,SEM_EXPIRY_DATE,SEM_STRIKE_PRICE,SEM_OPTION_TYPE,SEM_TICK_SIZE,SEM_EXPIRY_FLAG,SEM_EXCH_INSTRUMENT_TYPE,SEM_SERIES,SM_SYMBOL_NAME\n"
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockHTTPClient{
+				responses: map[string]*http.Response{
+					"dhan": {
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(bytes.NewBufferString(header + tc.csvRows)),
+					},
+				},
+			}
+			store := &mockSyncerStore{}
+			syncer := NewSyncer(store, nil)
+			syncer.SetHTTPClient(client)
+			syncer.SetDhanURL("http://mock/dhan")
+
+			if err := syncer.SyncDhan(context.Background()); err != nil {
+				t.Fatalf("SyncDhan failed: %v", err)
+			}
+			if len(store.insertedInstruments) != tc.wantCount {
+				t.Fatalf("expected %d instruments, got %d", tc.wantCount, len(store.insertedInstruments))
+			}
+
+			seen := make(map[int64]string, tc.wantCount)
+			for _, ins := range store.insertedInstruments {
+				if ins.InstrumentToken <= 1000000000000 || ins.InstrumentToken >= 2000000000000 {
+					t.Errorf("instrument %s token %d out of Dhan bounds (1e12, 2e12)", ins.Tradingsymbol, ins.InstrumentToken)
+				}
+				if prev, dup := seen[ins.InstrumentToken]; dup {
+					t.Errorf("token collision %d between %s and %s", ins.InstrumentToken, prev, ins.Tradingsymbol)
+				}
+				seen[ins.InstrumentToken] = ins.Tradingsymbol
+			}
+		})
+	}
+}
