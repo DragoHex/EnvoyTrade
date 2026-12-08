@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"envoytrade/internal/broker"
+	"envoytrade/internal/domain"
 
 	"github.com/google/uuid"
 )
@@ -389,5 +390,110 @@ func TestAccountPool_EvictAllDuringInFlightResolve_DoesNotCacheStale(t *testing.
 	}
 	if b2.(*dummyPoolBroker).id != "fresh" {
 		t.Fatalf("expected fresh broker after EvictAll, got %q", b2.(*dummyPoolBroker).id)
+	}
+}
+
+func TestAccountPool_ResolveBroker_RespectsContextCancelWhileWaitingOnLock(t *testing.T) {
+	accID := uuid.New()
+	inFlightStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	pool := broker.NewAccountPool(broker.ResolverFunc(func(ctx context.Context, id uuid.UUID) (broker.Broker, error) {
+		select {
+		case <-inFlightStarted:
+		default:
+			close(inFlightStarted)
+		}
+		<-releaseFirst
+		return &dummyPoolBroker{id: "ok"}, nil
+	}))
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := pool.ResolveBroker(context.Background(), accID)
+		firstDone <- err
+	}()
+
+	<-inFlightStarted
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := pool.ResolveBroker(waitCtx, accID)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		close(releaseFirst)
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed > 200*time.Millisecond {
+		close(releaseFirst)
+		t.Fatalf("ResolveBroker waited too long (%v) instead of honoring ctx deadline", elapsed)
+	}
+
+	close(releaseFirst)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first resolve failed: %v", err)
+	}
+}
+
+func TestAccountPool_SkipBrokerSync_DoesNotCacheUnsyncedBroker(t *testing.T) {
+	accID := uuid.New()
+	var calls int64
+
+	pool := broker.NewAccountPool(broker.ResolverFunc(func(ctx context.Context, id uuid.UUID) (broker.Broker, error) {
+		n := atomic.AddInt64(&calls, 1)
+		if domain.ShouldSkipBrokerSync(ctx) {
+			return &dummyPoolBroker{id: fmt.Sprintf("unsynced-%d", n)}, nil
+		}
+		return &dummyPoolBroker{id: fmt.Sprintf("synced-%d", n)}, nil
+	}))
+
+	b1, err := pool.ResolveBroker(domain.WithSkipBrokerSync(context.Background()), accID)
+	if err != nil {
+		t.Fatalf("skip-sync resolve failed: %v", err)
+	}
+	if b1.(*dummyPoolBroker).id != "unsynced-1" {
+		t.Fatalf("got %q, want unsynced-1", b1.(*dummyPoolBroker).id)
+	}
+	if pool.Count() != 0 {
+		t.Fatalf("expected pool count 0 after skip-sync miss, got %d", pool.Count())
+	}
+
+	b2, err := pool.ResolveBroker(context.Background(), accID)
+	if err != nil {
+		t.Fatalf("normal resolve failed: %v", err)
+	}
+	if b2.(*dummyPoolBroker).id != "synced-2" {
+		t.Fatalf("got %q, want synced-2", b2.(*dummyPoolBroker).id)
+	}
+	if pool.Count() != 1 {
+		t.Fatalf("expected pool count 1 after normal resolve, got %d", pool.Count())
+	}
+}
+
+func TestAccountPool_SkipBrokerSync_ReturnsExistingCachedBroker(t *testing.T) {
+	accID := uuid.New()
+	var calls int64
+
+	pool := broker.NewAccountPool(broker.ResolverFunc(func(ctx context.Context, id uuid.UUID) (broker.Broker, error) {
+		n := atomic.AddInt64(&calls, 1)
+		return &dummyPoolBroker{id: fmt.Sprintf("cached-%d", n)}, nil
+	}))
+
+	b1, err := pool.ResolveBroker(context.Background(), accID)
+	if err != nil {
+		t.Fatalf("warm resolve failed: %v", err)
+	}
+
+	b2, err := pool.ResolveBroker(domain.WithSkipBrokerSync(context.Background()), accID)
+	if err != nil {
+		t.Fatalf("skip-sync resolve on warm cache failed: %v", err)
+	}
+	if b1 != b2 {
+		t.Fatalf("expected cached broker pointer %p, got %p", b1, b2)
+	}
+	if got := atomic.LoadInt64(&calls); got != 1 {
+		t.Fatalf("expected 1 resolver call, got %d", got)
 	}
 }
