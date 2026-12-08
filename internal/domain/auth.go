@@ -88,3 +88,20 @@ func UserFromContext(ctx context.Context) (*User, bool) {
 	return u, ok && u != nil
 }
 
+type skipBrokerSyncCtxKey struct{}
+
+// WithSkipBrokerSync marks ctx so broker resolution builds a client from
+// current DB state without blocking on synchronous headless login or portfolio sync.
+func WithSkipBrokerSync(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipBrokerSyncCtxKey{}, true)
+}
+
+// ShouldSkipBrokerSync reports whether synchronous broker sync should be skipped.
+func ShouldSkipBrokerSync(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(skipBrokerSyncCtxKey{}).(bool)
+	return v
+}
+
