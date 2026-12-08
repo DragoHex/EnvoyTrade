@@ -176,7 +176,7 @@ func (c *Cache) ResolveLotSize(ctx context.Context, exchange, tradingsymbol stri
 		if contract, err := ParseCanonicalContract(ex, sym); err == nil {
 			c.enrichContractDay(&contract)
 			for _, k := range contract.LookupKeys() {
-				for _, b := range []string{"dhan", "kite", "kotak"} {
+				for _, b := range []string{"dhan", "kite", "kotak", "kotakneo", "angelone"} {
 					if anyInfo, exists := c.canonicalMap[k+":"+b]; exists && anyInfo.LotSize > 0 {
 						info = anyInfo
 						ok = true
@@ -242,7 +242,7 @@ func (c *Cache) ResolveTickSize(ctx context.Context, exchange, tradingsymbol str
 		if contract, err := ParseCanonicalContract(ex, sym); err == nil {
 			c.enrichContractDay(&contract)
 			for _, k := range contract.LookupKeys() {
-				for _, b := range []string{"kite", "kotak", "dhan"} {
+				for _, b := range []string{"kite", "kotak", "kotakneo", "dhan", "angelone"} {
 					if anyInfo, exists := c.canonicalMap[k+":"+b]; exists && anyInfo.TickSize.Sign() > 0 {
 						info = anyInfo
 						ok = true
@@ -338,6 +338,8 @@ func isUsableForBroker(tb string, info Info) bool {
 		return info.Tradingsymbol != ""
 	case "dhan":
 		return info.SecurityID != ""
+	case "angelone", "angel":
+		return info.SecurityID != "" && info.Tradingsymbol != ""
 	case "testbroker":
 		return info.Tradingsymbol != ""
 	case "":
@@ -389,6 +391,19 @@ func defaultSegmentForBroker(tb, exchange string) string {
 		default:
 			return "NSE_EQ"
 		}
+	case "angelone", "angel":
+		switch ex {
+		case "MCX", "MCX_FO", "MCX_COMM", "NCO", "NSE_COMM":
+			return "MCX"
+		case "NFO", "NSE_FO", "NSE_FNO":
+			return "NFO"
+		case "BFO", "BSE_FO", "BSE_FNO":
+			return "BFO"
+		case "BSE", "BSE_CM":
+			return "BSE"
+		default:
+			return "NSE"
+		}
 	default:
 		return ex
 	}
@@ -400,7 +415,7 @@ func (c *Cache) enrichContractDay(contract *CanonicalContract) {
 	}
 	// Probe canonicalMap across known brokers for month key
 	for _, k := range contract.LookupKeys() {
-		for _, b := range []string{"dhan", "kotak", "kite"} {
+		for _, b := range []string{"dhan", "kotak", "kotakneo", "angelone", "kite"} {
 			if info, exists := c.canonicalMap[k+":"+b]; exists && info.Tradingsymbol != "" {
 				if parsed, err := ParseCanonicalContract(contract.Exchange, info.Tradingsymbol); err == nil && parsed.HasDay {
 					contract.ExpiryDate = parsed.ExpiryDate
@@ -419,6 +434,9 @@ func (c *Cache) ResolveForBroker(targetBroker, exchange, tradingsymbol string) (
 	rawSym := strings.TrimSpace(tradingsymbol)
 	sym := strings.ToUpper(rawSym)
 	tb := strings.ToLower(strings.TrimSpace(targetBroker))
+	if tb == "angel" {
+		tb = "angelone"
+	}
 
 	if ex == "" || sym == "" {
 		return "", "", 0, "", fmt.Errorf("%w: empty exchange or symbol", domain.ErrNotFound)
@@ -452,7 +470,7 @@ func (c *Cache) ResolveForBroker(targetBroker, exchange, tradingsymbol string) (
 				}
 				return exSeg, cInfo.SecurityID, cInfo.LotSize, cInfo.Tradingsymbol, nil
 			}
-			for _, b := range []string{"dhan", "kite", "kotak"} {
+			for _, b := range []string{"dhan", "kite", "kotak", "kotakneo", "angelone"} {
 				if anyInfo, exists := c.canonicalMap[k+":"+b]; exists && anyInfo.LotSize > 0 && fallbackLot == 0 {
 					fallbackLot = anyInfo.LotSize
 				}
@@ -520,6 +538,8 @@ func (c *Cache) ResolveForBroker(targetBroker, exchange, tradingsymbol string) (
 				altSym = contract.ToKotakSymbol()
 			} else if tb == "kite" || tb == "zerodha" {
 				altSym = contract.ToKiteSymbol()
+			} else if tb == "angelone" {
+				altSym = contract.ToAngelOneSymbol()
 			}
 
 			if altSym != "" {
@@ -579,7 +599,7 @@ func (c *Cache) ResolveForBroker(targetBroker, exchange, tradingsymbol string) (
 					return targetInfo.ExchangeSegment, "", lot, altSym, nil
 				}
 
-				if tb == "dhan" {
+				if tb == "dhan" || tb == "angelone" {
 					secID, exSeg, lot, err := c.store.InstrumentSecurityID(context.Background(), ex, altSym)
 					if err == nil && secID != "" {
 						if exSeg == "" {

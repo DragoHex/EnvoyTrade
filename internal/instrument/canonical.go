@@ -225,6 +225,32 @@ func (c CanonicalContract) ToKiteSymbol() string {
 	return c.Underlying
 }
 
+// ToAngelOneSymbol generates the broker-specific trading symbol formatted for Angel One SmartAPI.
+func (c CanonicalContract) ToAngelOneSymbol() string {
+	if c.IsEquity {
+		return c.Underlying + "-EQ"
+	}
+
+	monthStr := strings.ToUpper(c.ExpiryDate.Format("Jan")) // e.g. NOV
+	yyStr := c.ExpiryDate.Format("06")                      // e.g. 26
+
+	if c.IsOption {
+		if c.HasDay {
+			return fmt.Sprintf("%s%02d%s%s%s%s", c.Underlying, c.ExpiryDate.Day(), monthStr, yyStr, c.Strike.String(), c.OptionType)
+		}
+		return fmt.Sprintf("%s%s%s%s%s", c.Underlying, yyStr, monthStr, c.Strike.String(), c.OptionType)
+	}
+
+	if c.IsFuture {
+		if c.HasDay {
+			return fmt.Sprintf("%s%02d%s%sFUT", c.Underlying, c.ExpiryDate.Day(), monthStr, yyStr)
+		}
+		return fmt.Sprintf("%s%s%sFUT", c.Underlying, yyStr, monthStr)
+	}
+
+	return c.Underlying
+}
+
 
 // ParseCanonicalContract decomposes any broker-specific trading symbol into a CanonicalContract.
 func ParseCanonicalContract(exchange, tradingsymbol string) (CanonicalContract, error) {
@@ -315,8 +341,89 @@ func ParseCanonicalContract(exchange, tradingsymbol string) (CanonicalContract, 
 		}, nil
 	}
 
-	// 3. Compact Options
+	// 3. Compact Options:
+	//   - For MCX: check DDMMMYY (e.g. NATGASMINI20NOV26115CE) BEFORE YYMMM (CRUDEOIL26NOV5000PE)
+	//     because DD in 20-31 can otherwise match YY.
+	//   - For non-MCX (NFO/BFO): check YYMMM (NIFTY26NOV24000CE) BEFORE DDMMMYY (NIFTY03NOV2621000PE),
+	//     and check DDMMMYY BEFORE YYMDD weekly (NIFTY26N0328350CE) so 5-digit strikes don't falsely match YYMDD.
+	if ex == "MCX" {
+		if m := reKotakMCXOption.FindStringSubmatch(sym); len(m) == 7 {
+			und := m[1]
+			day, _ := strconv.Atoi(m[2])
+			monStr := m[3]
+			yy, _ := strconv.Atoi(m[4])
+			strike, err := decimal.NewFromString(m[5])
+			if err != nil {
+				return CanonicalContract{}, fmt.Errorf("%w: invalid strike %s", domain.ErrNotFound, m[5])
+			}
+			optType := m[6]
+			if month, ok := monthMap[monStr]; ok {
+				year := 2000 + yy
+				return CanonicalContract{
+					Exchange:   canonicalExchange(ex),
+					Underlying: und,
+					ExpiryDate: time.Date(year, month, day, 0, 0, 0, 0, time.UTC),
+					HasDay:     true,
+					Strike:     strike,
+					OptionType: optType,
+					IsOption:   true,
+				}, nil
+			}
+		}
+	}
+
+	// Monthly Option without day (YYMMM<strike>): NIFTY26NOV24000CE, CRUDEOIL26NOV5000PE
+	if m := reKiteMonthlyOption.FindStringSubmatch(sym); len(m) == 6 {
+		und := m[1]
+		yy, _ := strconv.Atoi(m[2])
+		monStr := m[3]
+		strike, err := decimal.NewFromString(m[4])
+		if err != nil {
+			return CanonicalContract{}, fmt.Errorf("%w: invalid strike %s", domain.ErrNotFound, m[4])
+		}
+		optType := m[5]
+
+		if month, ok := monthMap[monStr]; ok {
+			year := 2000 + yy
+			return CanonicalContract{
+				Exchange:   canonicalExchange(ex),
+				Underlying: und,
+				ExpiryDate: time.Date(year, month, 1, 0, 0, 0, 0, time.UTC),
+				HasDay:     false,
+				Strike:     strike,
+				OptionType: optType,
+				IsOption:   true,
+			}, nil
+		}
+	}
+
 	if ex != "MCX" {
+		// Unambiguous DDMMMYY Option for NFO/BFO (AngelOne & Kotak): NIFTY03NOV2621000PE
+		if m := reKotakMCXOption.FindStringSubmatch(sym); len(m) == 7 {
+			und := m[1]
+			day, _ := strconv.Atoi(m[2])
+			monStr := m[3]
+			yy, _ := strconv.Atoi(m[4])
+			strike, err := decimal.NewFromString(m[5])
+			if err != nil {
+				return CanonicalContract{}, fmt.Errorf("%w: invalid strike %s", domain.ErrNotFound, m[5])
+			}
+			optType := m[6]
+
+			if month, ok := monthMap[monStr]; ok {
+				year := 2000 + yy
+				return CanonicalContract{
+					Exchange:   canonicalExchange(ex),
+					Underlying: und,
+					ExpiryDate: time.Date(year, month, day, 0, 0, 0, 0, time.UTC),
+					HasDay:     true,
+					Strike:     strike,
+					OptionType: optType,
+					IsOption:   true,
+				}, nil
+			}
+		}
+
 		// Weekly Index/Stock Option (Kite & Kotak): NIFTY26N0328350CE, SENSEX26D1772000PE
 		if m := reNSEWeeklyOption.FindStringSubmatch(sym); len(m) == 7 {
 			und := m[1]
