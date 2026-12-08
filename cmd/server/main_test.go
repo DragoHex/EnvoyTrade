@@ -865,9 +865,11 @@ type fakeInstrumentSyncer struct {
 	kiteCalled    bool
 	kiteExchanges []string
 	kiteErr       error
-	kotakCalled   bool
-	kotakSegments []string
-	kotakErr      error
+	kotakCalled    bool
+	kotakSegments  []string
+	kotakErr       error
+	angeloneCalled bool
+	angeloneErr    error
 }
 
 func (f *fakeInstrumentSyncer) SyncDhan(_ context.Context) error {
@@ -885,6 +887,11 @@ func (f *fakeInstrumentSyncer) SyncKotak(_ context.Context, segments []string) e
 	f.kotakCalled = true
 	f.kotakSegments = segments
 	return f.kotakErr
+}
+
+func (f *fakeInstrumentSyncer) SyncAngelOne(_ context.Context) error {
+	f.angeloneCalled = true
+	return f.angeloneErr
 }
 
 func TestRunSyncInstruments_MissingDatabaseURL(t *testing.T) {

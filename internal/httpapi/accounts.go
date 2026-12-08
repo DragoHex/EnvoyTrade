@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"envoytrade/internal/angelone"
 	"envoytrade/internal/crypto"
 	"envoytrade/internal/dhan"
 	"envoytrade/internal/domain"
@@ -196,8 +197,11 @@ func (h *handlers) postAccount(w http.ResponseWriter, r *http.Request) {
 	if broker == "kotak" {
 		broker = "kotakneo"
 	}
-	if broker != "kite" && broker != "testbroker" && broker != "dhan" && broker != "kotakneo" {
-		writeError(w, http.StatusBadRequest, `broker must be "kite", "dhan", "kotakneo", or "testbroker"`)
+	if broker == "angel" || broker == "angel-one" || broker == "angel_one" || broker == "angel one" {
+		broker = "angelone"
+	}
+	if broker != "kite" && broker != "testbroker" && broker != "dhan" && broker != "kotakneo" && broker != "angelone" {
+		writeError(w, http.StatusBadRequest, `broker must be "kite", "dhan", "kotakneo", "angelone", or "testbroker"`)
 		return
 	}
 	req.Broker = broker
@@ -224,6 +228,18 @@ func (h *handlers) postAccount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.ApiKey = normMobile
+	}
+	if broker == "angelone" {
+		normCode, err := angelone.NormalizeClientCode(req.BrokerAccountID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid Angel One client code: "+err.Error())
+			return
+		}
+		req.BrokerAccountID = normCode
+		if req.ApiKey == "" {
+			writeError(w, http.StatusBadRequest, "apiKey (SmartAPI API Key) is required for angelone")
+			return
+		}
 	}
 
 	if u, ok := domain.UserFromContext(r.Context()); ok && u != nil {
