@@ -810,6 +810,69 @@ func TestCache_ResolveTickSize(t *testing.T) {
 	})
 }
 
+func TestCache_DhanCrossSegmentSameSecurityID_NoRegression(t *testing.T) {
+	instruments := []domain.Instrument{
+		{
+			InstrumentToken: 1100000132322,
+			Broker:          "dhan",
+			Exchange:        "NFO",
+			Tradingsymbol:   "IOC-Dec2026-140-PE",
+			SecurityID:      "132322",
+			ExchangeSegment: "NSE_FNO",
+			LotSize:         4875,
+		},
+		{
+			InstrumentToken: 1400000132322,
+			Broker:          "dhan",
+			Exchange:        "NSE",
+			Tradingsymbol:   "SILVERM-23Jun2027-220500-CE",
+			SecurityID:      "132322",
+			ExchangeSegment: "MCX_COMM",
+			LotSize:         1,
+		},
+		{
+			InstrumentToken: 33874434,
+			Broker:          "kite",
+			Exchange:        "NFO",
+			Tradingsymbol:   "IOC26DEC140PE",
+			LotSize:         4875,
+		},
+	}
+
+	store := &mockStore{activeFO: instruments}
+	cache := NewCache(1000, store, nil)
+	if err := cache.AutoLoadActiveFO(context.Background()); err != nil {
+		t.Fatalf("AutoLoadActiveFO: %v", err)
+	}
+
+	// 1. Dhan NFO IOC-Dec2026-140-PE resolves cleanly
+	seg, secID, lot, sym, err := cache.ResolveForBroker("dhan", "NFO", "IOC-Dec2026-140-PE")
+	if err != nil {
+		t.Fatalf("ResolveForBroker dhan NFO IOC failed: %v", err)
+	}
+	if seg != "NSE_FNO" || secID != "132322" || lot != 4875 || sym != "IOC-Dec2026-140-PE" {
+		t.Errorf("got (%q, %q, %d, %q), want (NSE_FNO, 132322, 4875, IOC-Dec2026-140-PE)", seg, secID, lot, sym)
+	}
+
+	// 2. Dhan NSE/MCX_COMM SILVERM sharing security_id 132322 resolves cleanly
+	seg, secID, lot, sym, err = cache.ResolveForBroker("dhan", "NSE", "SILVERM-23Jun2027-220500-CE")
+	if err != nil {
+		t.Fatalf("ResolveForBroker dhan NSE SILVERM failed: %v", err)
+	}
+	if seg != "MCX_COMM" || secID != "132322" || lot != 1 || sym != "SILVERM-23Jun2027-220500-CE" {
+		t.Errorf("got (%q, %q, %d, %q), want (MCX_COMM, 132322, 1, SILVERM-23Jun2027-220500-CE)", seg, secID, lot, sym)
+	}
+
+	// 3. Kite cross-broker resolution for IOC-Dec2026-140-PE is unaffected
+	seg, _, lot, sym, err = cache.ResolveForBroker("kite", "NFO", "IOC-Dec2026-140-PE")
+	if err != nil {
+		t.Fatalf("ResolveForBroker kite NFO IOC failed: %v", err)
+	}
+	if seg != "NFO" || lot != 4875 || sym != "IOC26DEC140PE" {
+		t.Errorf("got (%q, %d, %q), want (NFO, 4875, IOC26DEC140PE)", seg, lot, sym)
+	}
+}
+
 
 
 

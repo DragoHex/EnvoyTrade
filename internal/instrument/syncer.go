@@ -121,6 +121,27 @@ func mapDhanExchangeSegment(exchange, segment string) string {
 	}
 }
 
+func dhanSegmentBase(exSeg string) int64 {
+	switch exSeg {
+	case "NSE_EQ":
+		return 1000000000000
+	case "NSE_FNO":
+		return 1100000000000
+	case "BSE_EQ":
+		return 1200000000000
+	case "BSE_FNO":
+		return 1300000000000
+	case "MCX_COMM":
+		return 1400000000000
+	case "NSE_CURRENCY":
+		return 1500000000000
+	case "BSE_CURRENCY":
+		return 1600000000000
+	default:
+		return 1700000000000
+	}
+}
+
 // isDhanEquity reports whether a Dhan scrip record is a cash equity or index instrument.
 // In Dhan's scrip master:
 //   - Cash equities strictly have SEM_INSTRUMENT_NAME == "EQUITY" and SEM_SEGMENT == "E" (or "G" for EGRs).
@@ -159,6 +180,8 @@ func (s *Syncer) SyncDhan(ctx context.Context) error {
 
 	// Map to domain.Instrument, filtering out equities to match Kite Zerodha (saving only non-equity/derivatives/commodities)
 	instruments := make([]domain.Instrument, 0, len(rawInsts))
+	seenTokens := make(map[int64]struct{}, len(rawInsts))
+	var fallbackSeq int64
 	for _, inst := range rawInsts {
 		if isDhanEquity(inst.Segment, inst.InstrumentName) {
 			continue
@@ -167,11 +190,23 @@ func (s *Syncer) SyncDhan(ctx context.Context) error {
 		exSeg := mapDhanExchangeSegment(inst.Exchange, inst.Segment)
 
 		secIDInt, _ := strconv.ParseInt(inst.SecurityID, 10, 64)
-		// Offset token to avoid collisions with Kite tokens (token >= 10^12)
-		token := 1000000000000 + secIDInt
-		if token <= 1000000000000 {
-			token = 1000000000000 + int64(len(instruments)+1)
+		// Offset token by exchange segment within [1e12, 2e12) to avoid collisions
+		// across Dhan segments (SecurityID is unique per segment, not globally) and with Kite/Kotak/AngelOne.
+		var token int64
+		if secIDInt > 0 && secIDInt < 100000000000 {
+			token = dhanSegmentBase(exSeg) + secIDInt
 		}
+		if _, exists := seenTokens[token]; token == 0 || exists {
+			for {
+				fallbackSeq++
+				candidate := int64(1800000000000) + fallbackSeq
+				if _, used := seenTokens[candidate]; !used {
+					token = candidate
+					break
+				}
+			}
+		}
+		seenTokens[token] = struct{}{}
 
 		lot := int(inst.LotSize)
 		if lot <= 0 {
