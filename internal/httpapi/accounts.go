@@ -534,6 +534,7 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	updated := false
+	needsFollowerRegister := false
 	resp := map[string]any{}
 
 	if req.Name != nil {
@@ -571,7 +572,7 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			if role == "follower" {
-				h.registerFollower(r.Context(), id)
+				needsFollowerRegister = true
 			}
 		}
 		updated = true
@@ -586,8 +587,9 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			resp["active"] = true
-			h.registerFollower(r.Context(), id)
+			needsFollowerRegister = true
 		} else {
+			needsFollowerRegister = false
 			if h.followerRegistrar != nil {
 				h.followerRegistrar.UnregisterFollower(id)
 			}
@@ -670,7 +672,7 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, "failed to attach account to group")
 				return
 			}
-			h.registerFollower(r.Context(), id)
+			needsFollowerRegister = true
 			resp["groupId"] = gDetail.GroupID.String()
 			resp["groupName"] = gDetail.GroupName
 			resp["masterId"] = gDetail.MasterID.String()
@@ -753,7 +755,7 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if role == "follower" {
-			h.registerFollower(r.Context(), id)
+			needsFollowerRegister = true
 		}
 		resp["ip"] = validIP
 		updated = true
@@ -832,7 +834,7 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 		}
 		role, _ := h.store.AccountRole(r.Context(), id)
 		if role == "follower" {
-			h.registerFollower(r.Context(), id)
+			needsFollowerRegister = true
 		}
 		resp["accessToken"] = "updated"
 		if authStatus == "pending" {
@@ -841,7 +843,7 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 		updated = true
 	}
 
-	if req.IP != nil || req.ApiKey != nil || req.ApiSecret != nil || req.Password != nil || req.TotpSecret != nil || req.AccessToken != nil {
+	if req.IP != nil || req.IPAddress != nil || req.ApiKey != nil || req.ApiSecret != nil || req.Password != nil || req.TotpSecret != nil || req.AccessToken != nil {
 		if h.brokerEvicter != nil {
 			h.brokerEvicter.Evict(id)
 		}
@@ -850,6 +852,10 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 				_ = h.syncer.SyncAccountPortfolio(context.Background(), id)
 			}()
 		}
+	}
+
+	if needsFollowerRegister {
+		h.registerFollower(r.Context(), id)
 	}
 
 	if !updated {
@@ -1104,7 +1110,7 @@ func (h *handlers) registerFollower(parent context.Context, followerID uuid.UUID
 	if h.followerRegistrar == nil {
 		return
 	}
-	regCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 15*time.Second)
+	regCtx, cancel := context.WithTimeout(domain.WithSkipBrokerSync(context.WithoutCancel(parent)), 15*time.Second)
 	defer cancel()
 	if err := h.followerRegistrar.RegisterFollower(regCtx, followerID); err != nil {
 		if h.logger != nil {
