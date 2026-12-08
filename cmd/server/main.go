@@ -671,16 +671,16 @@ func run(logger *slog.Logger) error {
 	}
 
 	// Auto-restart master ticker or refresh follower worker on headless token refresh
-	rawKiteSyncer.OnTokenRefreshed = func(refreshCtx context.Context, accountID uuid.UUID) error {
-		evicter.Evict(accountID)
-		return handleTokenRefreshed(refreshCtx, accountID, store, tickerManager, followerRegistrar, logger)
+	rawKiteSyncer.OnTokenRefreshed = func(_ context.Context, accountID uuid.UUID) error {
+		dispatchTokenRefreshedAsync(ctx, accountID, evicter, store, tickerManager, followerRegistrar, logger)
+		return nil
 	}
 
 	// Scheduled Dhan token renewal (12:15 AM & 06:00 AM IST)
 	dhanRenewer := dhan.NewRenewer(store, logger.With("component", "dhan_renewer"))
-	dhanRenewer.OnTokenRefreshed = func(refreshCtx context.Context, accountID uuid.UUID) error {
-		evicter.Evict(accountID)
-		return handleTokenRefreshed(refreshCtx, accountID, store, tickerManager, followerRegistrar, logger)
+	dhanRenewer.OnTokenRefreshed = func(_ context.Context, accountID uuid.UUID) error {
+		dispatchTokenRefreshedAsync(ctx, accountID, evicter, store, tickerManager, followerRegistrar, logger)
+		return nil
 	}
 	go func() {
 		defer func() {
@@ -695,13 +695,13 @@ func run(logger *slog.Logger) error {
 	}()
 
 	// Scheduled Kotak Neo token renewal (06:30 AM IST)
-	kotakRenewer.OnTokenRefreshed = func(refreshCtx context.Context, accountID uuid.UUID) error {
-		evicter.Evict(accountID)
-		return handleTokenRefreshed(refreshCtx, accountID, store, tickerManager, followerRegistrar, logger)
+	kotakRenewer.OnTokenRefreshed = func(_ context.Context, accountID uuid.UUID) error {
+		dispatchTokenRefreshedAsync(ctx, accountID, evicter, store, tickerManager, followerRegistrar, logger)
+		return nil
 	}
-	rawKotakSyncer.OnTokenRefreshed = func(refreshCtx context.Context, accountID uuid.UUID) error {
-		evicter.Evict(accountID)
-		return handleTokenRefreshed(refreshCtx, accountID, store, tickerManager, followerRegistrar, logger)
+	rawKotakSyncer.OnTokenRefreshed = func(_ context.Context, accountID uuid.UUID) error {
+		dispatchTokenRefreshedAsync(ctx, accountID, evicter, store, tickerManager, followerRegistrar, logger)
+		return nil
 	}
 	kotakRenewer.Start(ctx)
 
@@ -918,7 +918,8 @@ func (r *serverBrokerResolver) ResolveBroker(ctx context.Context, accountID uuid
 		return &fake.Broker{}, nil
 	}
 
-	if (authInfo.AccessToken == "" || authInfo.AuthStatus == "error" || (authInfo.TokenExpiresAt != nil && !time.Now().Before(*authInfo.TokenExpiresAt))) &&
+	if !domain.ShouldSkipBrokerSync(ctx) &&
+		(authInfo.AccessToken == "" || authInfo.AuthStatus == "error" || (authInfo.TokenExpiresAt != nil && !time.Now().Before(*authInfo.TokenExpiresAt))) &&
 		authInfo.EncryptedPassword != "" && authInfo.EncryptedTotpSecret != "" && r.syncer != nil {
 		var syncErr error
 		if sn, ok := r.syncer.(syncNowSyncer); ok {
@@ -1079,9 +1080,48 @@ func reconcileMissingFollowerWorkers(
 }
 
 func registerFollowerWithTimeout(ctx context.Context, registrar followerRegistrar, followerID uuid.UUID) error {
-	regCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	regCtx, cancel := context.WithTimeout(domain.WithSkipBrokerSync(ctx), 15*time.Second)
 	defer cancel()
 	return registrar.RegisterFollower(regCtx, followerID)
+}
+
+type accountEvicter interface {
+	Evict(accountID uuid.UUID)
+}
+
+// dispatchTokenRefreshedAsync evicts any cached broker synchronously and runs
+// handleTokenRefreshed asynchronously with a bounded timeout so token refresh
+// callbacks fired inside AccountPool.ResolveBroker never re-enter acctMu.
+func dispatchTokenRefreshedAsync(
+	rootCtx context.Context,
+	accountID uuid.UUID,
+	evicter accountEvicter,
+	store accountRoleStore,
+	tickerMgr masterTickerRestarter,
+	registrar followerRegistrar,
+	logger *slog.Logger,
+) <-chan struct{} {
+	if evicter != nil {
+		evicter.Evict(accountID)
+	}
+	done := make(chan struct{})
+	if rootCtx == nil {
+		rootCtx = context.Background()
+	}
+	go func() {
+		defer close(done)
+		defer func() {
+			if r := recover(); r != nil {
+				if logger != nil {
+					logger.Error("async token refresh handler panicked", "account_id", accountID, "panic", r)
+				}
+			}
+		}()
+		asyncCtx, cancel := context.WithTimeout(rootCtx, 15*time.Second)
+		defer cancel()
+		_ = handleTokenRefreshed(asyncCtx, accountID, store, tickerMgr, registrar, logger)
+	}()
+	return done
 }
 
 func handleTokenRefreshed(

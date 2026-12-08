@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1347,6 +1348,239 @@ func TestReconcileMissingFollowerWorkers_ErrorLoggedAndContinues(t *testing.T) {
 	logs := logBuf.String()
 	if !strings.Contains(logs, "periodic missing worker reconciliation failed") || !strings.Contains(logs, "proxy dial timeout") {
 		t.Errorf("expected warning log for failed reconciliation, got: %s", logs)
+	}
+}
+
+type ctxCapturingRegistrar struct {
+	mu       sync.Mutex
+	skipSync []bool
+}
+
+func (r *ctxCapturingRegistrar) RegisterFollower(ctx context.Context, _ uuid.UUID) error {
+	r.mu.Lock()
+	r.skipSync = append(r.skipSync, domain.ShouldSkipBrokerSync(ctx))
+	r.mu.Unlock()
+	return nil
+}
+
+func TestReconcileMissingFollowerWorkers_PassesSkipBrokerSync(t *testing.T) {
+	pool := worker.NewPool()
+	defer pool.Shutdown()
+
+	gid := uuid.New()
+	fMissing := uuid.New()
+	accs := []domain.Account{
+		{ID: fMissing, Role: "follower", Active: true, GroupID: &gid},
+	}
+
+	reg := &ctxCapturingRegistrar{}
+	reconcileMissingFollowerWorkers(context.Background(), accs, pool, reg, slog.Default())
+
+	if len(reg.skipSync) != 1 || !reg.skipSync[0] {
+		t.Fatalf("skipSync = %v, want [true]", reg.skipSync)
+	}
+}
+
+func TestResolveBroker_WithSkipBrokerSync_DoesNotCallSyncNow(t *testing.T) {
+	fid := uuid.New()
+	store := &mockResolverStore{
+		accounts: map[uuid.UUID]domain.AccountAuthInfo{
+			fid: {
+				ID:                  fid,
+				Role:                "follower",
+				Broker:              "testbroker",
+				ApiKey:              "key-1",
+				AccessToken:         "",
+				AuthStatus:          "error",
+				IPAddress:           "192.168.1.10",
+				EncryptedPassword:   "enc-pass",
+				EncryptedTotpSecret: "enc-totp",
+			},
+		},
+		proxies: map[string]domain.ProxyIP{
+			"192.168.1.10": {IPAddress: "192.168.1.10", Host: "proxy.internal", Port: 8080},
+		},
+	}
+
+	syncer := &mockResolveSyncer{}
+	resolver := setupTestResolver(store)
+	resolver.syncer = syncer
+
+	b, err := resolver.ResolveBroker(domain.WithSkipBrokerSync(context.Background()), fid)
+	if err != nil {
+		t.Fatalf("ResolveBroker failed: %v", err)
+	}
+	if b == nil {
+		t.Fatal("expected non-nil broker")
+	}
+	if syncer.syncNowCalls != 0 || syncer.debouncedCalls != 0 {
+		t.Fatalf("expected 0 sync calls with SkipBrokerSync, got syncNow=%d debounced=%d", syncer.syncNowCalls, syncer.debouncedCalls)
+	}
+}
+
+type syncThreadSafeStore struct {
+	mu       sync.RWMutex
+	accounts map[uuid.UUID]domain.AccountAuthInfo
+	proxies  map[string]domain.ProxyIP
+}
+
+func (s *syncThreadSafeStore) AccountAuthInfo(_ context.Context, id uuid.UUID) (domain.AccountAuthInfo, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	acc, ok := s.accounts[id]
+	if !ok {
+		return domain.AccountAuthInfo{}, domain.ErrNotFound
+	}
+	return acc, nil
+}
+
+func (s *syncThreadSafeStore) ProxyIPByAddress(_ context.Context, ip string) (domain.ProxyIP, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.proxies[ip]
+	if !ok {
+		return domain.ProxyIP{}, domain.ErrNotFound
+	}
+	return p, nil
+}
+
+func (s *syncThreadSafeStore) AccountRole(_ context.Context, id uuid.UUID) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	acc, ok := s.accounts[id]
+	if !ok {
+		return "", domain.ErrNotFound
+	}
+	return acc.Role, nil
+}
+
+type callbackSyncer struct {
+	onSyncNow func(ctx context.Context, id uuid.UUID) error
+}
+
+func (c *callbackSyncer) SyncAccountPortfolio(ctx context.Context, id uuid.UUID) error {
+	return c.SyncNow(ctx, id)
+}
+
+func (c *callbackSyncer) SyncNow(ctx context.Context, id uuid.UUID) error {
+	return c.onSyncNow(ctx, id)
+}
+
+func TestAccountPool_ReEntrantTokenRefresh_DoesNotDeadlock(t *testing.T) {
+	fid := uuid.New()
+	store := &syncThreadSafeStore{
+		accounts: map[uuid.UUID]domain.AccountAuthInfo{
+			fid: {
+				ID:                  fid,
+				Role:                "follower",
+				Broker:              "testbroker",
+				ApiKey:              "key-1",
+				AccessToken:         "",
+				AuthStatus:          "pending",
+				IPAddress:           "192.168.1.10",
+				EncryptedPassword:   "enc-pass",
+				EncryptedTotpSecret: "enc-totp",
+			},
+		},
+		proxies: map[string]domain.ProxyIP{
+			"192.168.1.10": {IPAddress: "192.168.1.10", Host: "proxy.internal", Port: 8080},
+		},
+	}
+
+	resolver := setupTestResolver(store)
+	accountPool := broker.NewAccountPool(resolver)
+	workerPool := worker.NewPool()
+	defer workerPool.Shutdown()
+
+	registrar := &workerFollowerRegistrar{
+		pool:     workerPool,
+		resolver: accountPool,
+		store:    &mockWorkerStore{},
+		logger:   slog.Default(),
+	}
+
+	var asyncDone chan struct{}
+	asyncDone = make(chan struct{}, 2)
+
+	resolver.syncer = &callbackSyncer{
+		onSyncNow: func(ctx context.Context, id uuid.UUID) error {
+			store.mu.Lock()
+			acc := store.accounts[id]
+			acc.AccessToken = "fresh-token"
+			acc.AuthStatus = "authenticated"
+			future := time.Now().Add(6 * time.Hour)
+			acc.TokenExpiresAt = &future
+			store.accounts[id] = acc
+			store.mu.Unlock()
+
+			// Simulate OnTokenRefreshed callback fired inside SyncNow while AccountPool holds acctMu.
+			done := dispatchTokenRefreshedAsync(context.Background(), id, accountPool, store, nil, registrar, slog.Default())
+			go func() {
+				<-done
+				asyncDone <- struct{}{}
+			}()
+			return nil
+		},
+	}
+
+	regDone := make(chan error, 1)
+	go func() {
+		regCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		regDone <- registrar.RegisterFollower(regCtx, fid)
+	}()
+
+	select {
+	case err := <-regDone:
+		if err != nil {
+			t.Fatalf("RegisterFollower failed: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("RegisterFollower deadlocked on re-entrant OnTokenRefreshed")
+	}
+
+	select {
+	case <-asyncDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("async token refresh handler did not complete")
+	}
+
+	if !workerPool.HasWorker(fid) {
+		t.Fatal("expected worker to be registered in workerPool")
+	}
+	if accountPool.Count() != 1 {
+		t.Fatalf("expected AccountPool to hold refreshed broker, count=%d", accountPool.Count())
+	}
+}
+
+type panickingRegistrar struct {
+	called chan struct{}
+}
+
+func (p *panickingRegistrar) RegisterFollower(_ context.Context, _ uuid.UUID) error {
+	close(p.called)
+	panic("boom")
+}
+
+func TestDispatchTokenRefreshedAsync_StoreOrRegistrarError_DoesNotPanicOrLeak(t *testing.T) {
+	fid := uuid.New()
+	store := &mockRoleStore{roles: map[uuid.UUID]string{fid: "follower"}}
+	evicter := broker.NewAccountPool(broker.ResolverFunc(func(context.Context, uuid.UUID) (broker.Broker, error) {
+		return &fake.Broker{}, nil
+	}))
+	reg := &panickingRegistrar{called: make(chan struct{})}
+
+	done := dispatchTokenRefreshedAsync(context.Background(), fid, evicter, store, nil, reg, slog.Default())
+
+	select {
+	case <-reg.called:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected registrar to be invoked")
+	}
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected async dispatcher to recover from panic and finish")
 	}
 }
 
