@@ -558,6 +558,7 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 		}
 		resp["active"] = *req.Active
 		if !*req.Active {
+			needsFollowerRegister = false
 			if role == "follower" {
 				if writePatchStoreError(w, h.store.SetFollowLinkEnabled(r.Context(), id, false)) {
 					return
@@ -754,9 +755,6 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 		if writePatchStoreError(w, setErr) {
 			return
 		}
-		if role == "follower" {
-			needsFollowerRegister = true
-		}
 		resp["ip"] = validIP
 		updated = true
 	}
@@ -832,10 +830,6 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 		if writePatchStoreError(w, h.store.SetAccountAccessToken(r.Context(), id, tokenStr, expiresAt, authStatus, "")) {
 			return
 		}
-		role, _ := h.store.AccountRole(r.Context(), id)
-		if role == "follower" {
-			needsFollowerRegister = true
-		}
 		resp["accessToken"] = "updated"
 		if authStatus == "pending" {
 			resp["status"] = "pending"
@@ -843,9 +837,15 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 		updated = true
 	}
 
+	deactivatedOrDisabled := (req.Active != nil && !*req.Active) || (req.Enabled != nil && !*req.Enabled)
 	if req.IP != nil || req.IPAddress != nil || req.ApiKey != nil || req.ApiSecret != nil || req.Password != nil || req.TotpSecret != nil || req.AccessToken != nil {
 		if h.brokerEvicter != nil {
 			h.brokerEvicter.Evict(id)
+		}
+		if !deactivatedOrDisabled {
+			if role, err := h.store.AccountRole(r.Context(), id); err == nil && role == "follower" {
+				needsFollowerRegister = true
+			}
 		}
 		if h.syncer != nil {
 			go func() {
@@ -854,7 +854,7 @@ func (h *handlers) patchAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if needsFollowerRegister {
+	if needsFollowerRegister && !deactivatedOrDisabled {
 		h.registerFollower(r.Context(), id)
 	}
 
@@ -1089,11 +1089,11 @@ func (h *handlers) switchAccountRole(w http.ResponseWriter, r *http.Request) {
 		if h.tickerMgr != nil {
 			_ = h.tickerMgr.StopMaster(id)
 		}
-		if result.Active {
-			h.registerFollower(r.Context(), id)
-		}
 		if result.HadIP != result.NewIP && h.brokerEvicter != nil {
 			h.brokerEvicter.Evict(id)
+		}
+		if result.Active {
+			h.registerFollower(r.Context(), id)
 		}
 	}
 
