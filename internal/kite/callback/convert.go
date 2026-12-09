@@ -2,6 +2,7 @@ package callback
 
 import (
 	"encoding/json"
+	"time"
 
 	"envoytrade/internal/domain"
 
@@ -39,7 +40,7 @@ func ToMasterFill(o kiteconnect.Order, masterID uuid.UUID) domain.MasterFill {
 		TriggerPrice:    decimal.NewFromFloat(o.TriggerPrice),
 		AveragePrice:    decimal.NewFromFloat(o.AveragePrice),
 		Status:          o.Status,
-		OrderTimestamp:  o.OrderTimestamp.Time,
+		OrderTimestamp:  EffectiveOrderTimestamp(o),
 		RawPayload:      raw,
 		Tag:             o.Tag,
 	}
@@ -62,8 +63,23 @@ func ToOrderUpdate(o kiteconnect.Order, followerID uuid.UUID) domain.OrderUpdate
 		Status:          o.Status,
 		FilledQuantity:  int(o.FilledQuantity),
 		AveragePrice:    decimal.NewFromFloat(o.AveragePrice),
-		OrderTimestamp:  o.OrderTimestamp.Time,
+		OrderTimestamp:  EffectiveOrderTimestamp(o),
 		Tag:             o.Tag,
 		RawPayload:      raw,
 	}
+}
+
+// EffectiveOrderTimestamp prefers fill/update time over placement time so reconciliation
+// polling evaluates when an order executed rather than when a LIMIT order was originally placed.
+func EffectiveOrderTimestamp(o kiteconnect.Order) time.Time {
+	for _, t := range []time.Time{
+		o.ExchangeUpdateTimestamp.Time,
+		o.OrderTimestamp.Time,
+		o.ExchangeTimestamp.Time,
+	} {
+		if !t.IsZero() {
+			return t
+		}
+	}
+	return time.Time{}
 }

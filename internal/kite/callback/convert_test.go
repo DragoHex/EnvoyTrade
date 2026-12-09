@@ -149,3 +149,23 @@ func TestIsTerminal(t *testing.T) {
 		}
 	}
 }
+
+func TestToMasterFill_And_ToOrderUpdate_OrderTimestampPrecedence(t *testing.T) {
+	tPlace := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	tFill := time.Date(2026, 12, 9, 14, 30, 0, 0, time.UTC)
+
+	o := sampleOrder()
+	o.OrderTimestamp = models.Time{Time: tPlace}
+	o.ExchangeTimestamp = models.Time{Time: tPlace}
+	o.ExchangeUpdateTimestamp = models.Time{Time: tFill}
+
+	fill := callback.ToMasterFill(o, uuid.New())
+	if !fill.OrderTimestamp.Equal(tFill) {
+		t.Errorf("ToMasterFill OrderTimestamp = %v, want %v (ExchangeUpdateTimestamp)", fill.OrderTimestamp, tFill)
+	}
+
+	upd := callback.ToOrderUpdate(o, uuid.New())
+	if !upd.OrderTimestamp.Equal(tFill) {
+		t.Errorf("ToOrderUpdate OrderTimestamp = %v, want %v (ExchangeUpdateTimestamp)", upd.OrderTimestamp, tFill)
+	}
+}

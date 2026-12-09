@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"envoytrade/internal/broker"
 	"envoytrade/internal/domain"
@@ -646,6 +647,33 @@ func TestBroker_Execution(t *testing.T) {
 		}
 		if orders[1].FilledQuantity != 25 {
 			t.Errorf("NSE orders[1].FilledQuantity = %d, want 25 (shares)", orders[1].FilledQuantity)
+		}
+	})
+
+	t.Run("Positive: GetOrders Preserves OrderTimestamp (ordDtTm)", func(t *testing.T) {
+		fillTime := time.Date(2026, 12, 9, 14, 45, 0, 0, domain.IST)
+		mockAPI := &mockKotakAPI{
+			getOrdersFunc: func(ctx context.Context) ([]models.Order, error) {
+				return []models.Order{
+					{
+						OrderNumber:    "261102000496971",
+						TradingSymbol:  "NIFTY26DEC25900PE",
+						Status:         "COMPLETE",
+						OrderTimestamp: models.BrokerTime{Time: fillTime},
+					},
+				}, nil
+			},
+		}
+		b := kotak.NewBroker(mockAPI, true, nil)
+		orders, err := b.GetOrders(context.Background())
+		if err != nil {
+			t.Fatalf("GetOrders failed: %v", err)
+		}
+		if len(orders) != 1 {
+			t.Fatalf("len(orders) = %d, want 1", len(orders))
+		}
+		if !orders[0].OrderTimestamp.Equal(fillTime) {
+			t.Errorf("orders[0].OrderTimestamp = %v, want %v", orders[0].OrderTimestamp, fillTime)
 		}
 	})
 }

@@ -347,6 +347,24 @@ func NewRouter(cfg *Config, eng *OrderEngine, hub *WSHub, postback *PostbackDisp
 		writeKiteSuccess(w, map[string]string{"message": "order cancelled"})
 	})
 
+	// Override timestamps (test helper)
+	mux.HandleFunc("POST /api/orders/{order_id}/timestamps", func(w http.ResponseWriter, r *http.Request) {
+		orderID := r.PathValue("order_id")
+		var body struct {
+			OrderTimestamp          string `json:"order_timestamp"`
+			ExchangeUpdateTimestamp string `json:"exchange_update_timestamp"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeKiteError(w, http.StatusBadRequest, "InputException", "invalid json")
+			return
+		}
+		if err := eng.SetOrderTimestamps(orderID, body.OrderTimestamp, body.ExchangeUpdateTimestamp); err != nil {
+			writeKiteError(w, http.StatusBadRequest, "OrderException", err.Error())
+			return
+		}
+		writeKiteSuccess(w, map[string]string{"message": "timestamps updated"})
+	})
+
 	// Get all instruments (JSON)
 	mux.HandleFunc("GET /api/instruments", func(w http.ResponseWriter, r *http.Request) {
 		writeKiteSuccess(w, eng.GetAllInstruments())

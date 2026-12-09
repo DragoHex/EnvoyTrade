@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"time"
 
 	"envoytrade/internal/broker"
 	"envoytrade/internal/domain"
@@ -120,14 +119,7 @@ func (b *Broker) GetPositions(ctx context.Context) ([]broker.Position, error) {
 
 func toTestBrokerOrder(o sdk.Order) broker.Order {
 	raw, _ := json.Marshal(o)
-	var t time.Time
-	if o.OrderTimestamp != "" {
-		if parsed, err := time.Parse("2006-01-02 15:04:05", o.OrderTimestamp); err == nil {
-			t = parsed
-		} else if parsed, err := time.Parse(time.RFC3339, o.OrderTimestamp); err == nil {
-			t = parsed
-		}
-	}
+	t := domain.ParseFirstIST(o.ExchangeUpdateTimestamp, o.OrderTimestamp, o.ExchangeTimestamp)
 	return broker.Order{
 		OrderID:         o.OrderID,
 		Exchange:        o.Exchange,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"envoytrade/internal/broker"
 	"envoytrade/internal/dhan"
@@ -415,5 +416,85 @@ func TestBroker_PlaceOrder_UnresolvedSymbolReturnsNotFound(t *testing.T) {
 	}
 	if !errors.Is(err, domain.ErrNotFound) {
 		t.Errorf("expected domain.ErrNotFound, got: %v", err)
+	}
+}
+
+func TestBroker_GetOrders_OrderTimestampPrecedence(t *testing.T) {
+	resolver := setupTestResolver(t)
+	api := &fakeDhanAPI{
+		orders: []models.OrderResponse{
+			{
+				OrderID:         "dhan-limit-filled",
+				ExchangeSegment: "NSE_FNO",
+				TradingSymbol:   "NIFTY-Dec2026-25900-PE",
+				TransactionType: "SELL",
+				OrderType:       "LIMIT",
+				ProductType:     "MARGIN",
+				OrderStatus:     "TRADED",
+				Quantity:        130,
+				FilledQty:       130,
+				CreateTime:      "2026-12-09 10:49:00",
+				ExchangeTime:    "2026-12-09 14:40:00",
+				UpdateTime:      "2026-12-09 14:41:05",
+			},
+			{
+				OrderID:         "dhan-exch-fallback",
+				ExchangeSegment: "NSE_FNO",
+				TradingSymbol:   "NIFTY-Dec2026-25900-PE",
+				TransactionType: "SELL",
+				OrderType:       "LIMIT",
+				ProductType:     "MARGIN",
+				OrderStatus:     "TRADED",
+				CreateTime:      "2026-12-09 10:49:00",
+				ExchangeTime:    "2026-12-09 14:35:00",
+				UpdateTime:      "NA",
+			},
+			{
+				OrderID:         "dhan-create-fallback",
+				ExchangeSegment: "NSE_FNO",
+				TradingSymbol:   "NIFTY-Dec2026-25900-PE",
+				TransactionType: "SELL",
+				OrderType:       "LIMIT",
+				ProductType:     "MARGIN",
+				OrderStatus:     "REJECTED",
+				CreateTime:      "2026-12-09 10:50:00",
+				ExchangeTime:    "invalid",
+				UpdateTime:      "",
+			},
+			{
+				OrderID:         "dhan-all-empty",
+				ExchangeSegment: "NSE_FNO",
+				TradingSymbol:   "NIFTY-Dec2026-25900-PE",
+				OrderStatus:     "PENDING",
+			},
+		},
+	}
+
+	b := dhan.NewBroker(api, true, resolver)
+	orders, err := b.GetOrders(context.Background())
+	if err != nil {
+		t.Fatalf("GetOrders failed: %v", err)
+	}
+	if len(orders) != 4 {
+		t.Fatalf("got %d orders, want 4", len(orders))
+	}
+
+	wantUpdate := time.Date(2026, 12, 9, 14, 41, 5, 0, domain.IST)
+	if !orders[0].OrderTimestamp.Equal(wantUpdate) {
+		t.Errorf("orders[0].OrderTimestamp = %v, want %v (UpdateTime)", orders[0].OrderTimestamp, wantUpdate)
+	}
+
+	wantExch := time.Date(2026, 12, 9, 14, 35, 0, 0, domain.IST)
+	if !orders[1].OrderTimestamp.Equal(wantExch) {
+		t.Errorf("orders[1].OrderTimestamp = %v, want %v (ExchangeTime)", orders[1].OrderTimestamp, wantExch)
+	}
+
+	wantCreate := time.Date(2026, 12, 9, 10, 50, 0, 0, domain.IST)
+	if !orders[2].OrderTimestamp.Equal(wantCreate) {
+		t.Errorf("orders[2].OrderTimestamp = %v, want %v (CreateTime)", orders[2].OrderTimestamp, wantCreate)
+	}
+
+	if !orders[3].OrderTimestamp.IsZero() {
+		t.Errorf("orders[3].OrderTimestamp = %v, want zero time", orders[3].OrderTimestamp)
 	}
 }

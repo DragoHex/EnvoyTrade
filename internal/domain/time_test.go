@@ -142,3 +142,23 @@ func TestParseIST(t *testing.T) {
 		}
 	}
 }
+
+func TestParseFirstIST(t *testing.T) {
+	wantFill := time.Date(2026, 12, 9, 10, 33, 18, 0, domain.IST)
+	wantCreate := time.Date(2026, 12, 9, 10, 26, 56, 0, domain.IST)
+
+	// Positive: picks first valid timestamp (UpdateTime over CreateTime).
+	if got := domain.ParseFirstIST("2026-12-09 10:33:18", "2026-12-09 10:26:56"); !got.Equal(wantFill) {
+		t.Errorf("ParseFirstIST(fill, create) = %v, want %v", got, wantFill)
+	}
+
+	// Negative: skips empty, "NA", "null", and invalid strings, falling back to CreateTime.
+	if got := domain.ParseFirstIST("", "NA", "null", "not-a-time", "2026-12-09 10:26:56"); !got.Equal(wantCreate) {
+		t.Errorf("ParseFirstIST(invalid..., create) = %v, want %v", got, wantCreate)
+	}
+
+	// Edge: all candidates empty/invalid returns zero time.
+	if got := domain.ParseFirstIST("", "NA", "invalid"); !got.IsZero() {
+		t.Errorf("ParseFirstIST(all invalid) = %v, want zero time", got)
+	}
+}

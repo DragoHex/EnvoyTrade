@@ -35,6 +35,16 @@ func ParseIST(s string) time.Time {
 	return time.Time{}
 }
 
+// ParseFirstIST returns the first non-zero IST timestamp parsed from values.
+func ParseFirstIST(values ...string) time.Time {
+	for _, v := range values {
+		if t := ParseIST(v); !t.IsZero() {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
 // FormatIST returns the timestamp formatted as "YYYY-MM-DD HH:MM:SS" in IST.
 func FormatIST(t time.Time) string {
 	if t.IsZero() {

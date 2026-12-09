@@ -557,5 +557,101 @@ func TestPoller_ReconcileMaster_ChronologicalOrder(t *testing.T) {
 	}
 }
 
+func TestPoller_PollingWindow_UsesFillTime(t *testing.T) {
+	masterID := uuid.New()
+	followerID := uuid.New()
+	store := &fakeStore{
+		accounts: []domain.Account{
+			{ID: masterID, Role: "master", Active: true},
+			{ID: followerID, Role: "follower", Active: true},
+		},
+	}
+
+	now := time.Now()
+	cfg := recon.DefaultConfig() // PollingWindow = 15m
+
+	// Master orders:
+	// 1. Positive: LIMIT order filled 2m ago (within 15m PollingWindow) -> reconciled.
+	// 2. Negative: stale order filled 20m ago (outside 15m PollingWindow) -> skipped.
+	// 3. Edge: zero OrderTimestamp -> reconciled (not dropped by windowStart).
+	// 4. Chronological: BUY at T-10m + LIMIT SELL filled at T-1m -> BUY before SELL.
+	masterReader := &fakeMasterReader{
+		orders: map[uuid.UUID][]broker.Order{
+			masterID: {
+				{
+					OrderID:         "ORD-SELL-LIMIT-RECENT",
+					Status:          "COMPLETE",
+					TransactionType: "SELL",
+					OrderType:       "LIMIT",
+					FilledQuantity:  130,
+					OrderTimestamp:  now.Add(-1 * time.Minute),
+				},
+				{
+					OrderID:         "ORD-STALE-OUTSIDE-WINDOW",
+					Status:          "COMPLETE",
+					TransactionType: "BUY",
+					OrderType:       "LIMIT",
+					FilledQuantity:  65,
+					OrderTimestamp:  now.Add(-20 * time.Minute),
+				},
+				{
+					OrderID:         "ORD-BUY-EARLIER",
+					Status:          "COMPLETE",
+					TransactionType: "BUY",
+					OrderType:       "MARKET",
+					FilledQuantity:  130,
+					OrderTimestamp:  now.Add(-10 * time.Minute),
+				},
+				{
+					OrderID:         "ORD-ZERO-TS",
+					Status:          "COMPLETE",
+					TransactionType: "BUY",
+					OrderType:       "LIMIT",
+					FilledQuantity:  65,
+				},
+			},
+		},
+	}
+
+	followerReader := &fakeFollowerReader{
+		orders: map[uuid.UUID][]broker.Order{
+			followerID: {
+				{
+					OrderID:        "FOL-RECENT-FILL",
+					Status:         "COMPLETE",
+					FilledQuantity: 65,
+					OrderTimestamp: now.Add(-2 * time.Minute),
+				},
+				{
+					OrderID:        "FOL-STALE-FILL",
+					Status:         "COMPLETE",
+					FilledQuantity: 65,
+					OrderTimestamp: now.Add(-20 * time.Minute),
+				},
+			},
+		},
+	}
+
+	consumer := &fakeConsumer{}
+	followerConsumer := &fakeFollowerConsumer{}
+	alerter := &fakeAlerter{}
+	poller := recon.NewPoller(store, masterReader, followerReader, consumer, alerter, cfg, nil)
+	poller.FollowerConsumer = followerConsumer
+
+	if err := poller.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+
+	if len(consumer.handled) != 3 {
+		t.Fatalf("expected 3 master fills (recent + earlier + zero-ts), got %d", len(consumer.handled))
+	}
+	if consumer.handled[0].BrokerOrderID != "ORD-BUY-EARLIER" || consumer.handled[1].BrokerOrderID != "ORD-SELL-LIMIT-RECENT" {
+		t.Errorf("expected chronological BUY before SELL, got %q then %q", consumer.handled[0].BrokerOrderID, consumer.handled[1].BrokerOrderID)
+	}
+	if len(followerConsumer.handled) != 1 || followerConsumer.handled[0].BrokerOrderID != "FOL-RECENT-FILL" {
+		t.Errorf("expected only FOL-RECENT-FILL, got %+v", followerConsumer.handled)
+	}
+}
+
 
 

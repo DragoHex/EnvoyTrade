@@ -314,6 +314,27 @@ func (e *OrderEngine) CancelOrder(orderID string) error {
 	return nil
 }
 
+// SetOrderTimestamps overrides order placement/update timestamps for deterministic reconciliation testing.
+func (e *OrderEngine) SetOrderTimestamps(orderID, orderTimestamp, exchangeUpdateTimestamp string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	o, exists := e.orders[orderID]
+	if !exists {
+		return fmt.Errorf("order %s not found", orderID)
+	}
+	if orderTimestamp != "" {
+		o.OrderTimestamp = orderTimestamp
+	}
+	if exchangeUpdateTimestamp != "" {
+		o.ExchangeUpdateTimestamp = exchangeUpdateTimestamp
+	}
+	if hist := e.history[o.OrderID]; len(hist) > 0 {
+		hist[len(hist)-1] = *o
+	}
+	return nil
+}
+
 // GetOrders returns all orders for a user, sorted latest first.
 func (e *OrderEngine) GetOrders(userID string) []*Order {
 	e.mu.RLock()

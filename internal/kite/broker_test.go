@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"envoytrade/internal/broker"
 	"envoytrade/internal/domain"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/shopspring/decimal"
 	kiteconnect "github.com/zerodha/gokiteconnect/v4"
+	"github.com/zerodha/gokiteconnect/v4/models"
 )
 
 type fakeKiteAPI struct {
@@ -476,6 +478,57 @@ func TestBroker_GetOrders_MapsToBrokerOrders(t *testing.T) {
 	}
 	if o.Tag != "tag-kite" {
 		t.Errorf("tag = %s, want tag-kite", o.Tag)
+	}
+}
+
+func TestBroker_GetOrders_OrderTimestampPrecedence(t *testing.T) {
+	tExchPlace := time.Date(2026, 12, 9, 13, 32, 38, 0, time.UTC)
+	tOrder := time.Date(2026, 12, 9, 13, 34, 1, 0, time.UTC)
+	tExchUpdate := time.Date(2026, 12, 9, 14, 15, 0, 0, time.UTC)
+
+	api := &fakeKiteAPI{
+		orders: kiteconnect.Orders{
+			{
+				OrderID:                 "kite-exch-update",
+				ExchangeUpdateTimestamp: models.Time{Time: tExchUpdate},
+				OrderTimestamp:          models.Time{Time: tOrder},
+				ExchangeTimestamp:       models.Time{Time: tExchPlace},
+			},
+			{
+				// Negative: ExchangeUpdateTimestamp zero; must use OrderTimestamp, NOT older ExchangeTimestamp.
+				OrderID:           "kite-order-ts-over-exch-ts",
+				OrderTimestamp:    models.Time{Time: tOrder},
+				ExchangeTimestamp: models.Time{Time: tExchPlace},
+			},
+			{
+				// Fallback when only ExchangeTimestamp is set.
+				OrderID:           "kite-exch-ts-fallback",
+				ExchangeTimestamp: models.Time{Time: tExchPlace},
+			},
+			{
+				OrderID: "kite-zero-ts",
+			},
+		},
+	}
+	b := kite.NewBroker(api, false)
+	orders, err := b.GetOrders(context.Background())
+	if err != nil {
+		t.Fatalf("GetOrders failed: %v", err)
+	}
+	if len(orders) != 4 {
+		t.Fatalf("got %d orders, want 4", len(orders))
+	}
+	if !orders[0].OrderTimestamp.Equal(tExchUpdate) {
+		t.Errorf("orders[0].OrderTimestamp = %v, want %v (ExchangeUpdateTimestamp)", orders[0].OrderTimestamp, tExchUpdate)
+	}
+	if !orders[1].OrderTimestamp.Equal(tOrder) {
+		t.Errorf("orders[1].OrderTimestamp = %v, want %v (OrderTimestamp)", orders[1].OrderTimestamp, tOrder)
+	}
+	if !orders[2].OrderTimestamp.Equal(tExchPlace) {
+		t.Errorf("orders[2].OrderTimestamp = %v, want %v (ExchangeTimestamp)", orders[2].OrderTimestamp, tExchPlace)
+	}
+	if !orders[3].OrderTimestamp.IsZero() {
+		t.Errorf("orders[3].OrderTimestamp = %v, want zero", orders[3].OrderTimestamp)
 	}
 }
 

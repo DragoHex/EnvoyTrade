@@ -57,6 +57,16 @@ func (c *Client) ManualCancel(orderID string) error {
 	return c.doRequest(http.MethodPost, path, nil, "", nil)
 }
 
+// SetOrderTimestamps overrides order_timestamp and/or exchange_update_timestamp on a testbroker order.
+func (c *Client) SetOrderTimestamps(orderID, orderTimestamp, exchangeUpdateTimestamp string) error {
+	payload, _ := json.Marshal(map[string]string{
+		"order_timestamp":           orderTimestamp,
+		"exchange_update_timestamp": exchangeUpdateTimestamp,
+	})
+	path := fmt.Sprintf("/api/orders/%s/timestamps", orderID)
+	return c.doRequest(http.MethodPost, path, bytes.NewReader(payload), "application/json", nil)
+}
+
 // GetAllOrders fetches all orders across all user accounts from the admin API.
 func (c *Client) GetAllOrders() ([]Order, error) {
 	var orders []Order

@@ -298,12 +298,7 @@ func (p *Poller) ReconcileMaster(ctx context.Context, masterID uuid.UUID) error 
 
 	// Sort orders chronologically (oldest first) so BUY executions precede SELL executions
 	// when brokers return order book in reverse chronological order (newest first).
-	sort.SliceStable(orders, func(i, j int) bool {
-		if orders[i].OrderTimestamp.IsZero() || orders[j].OrderTimestamp.IsZero() {
-			return false
-		}
-		return orders[i].OrderTimestamp.Before(orders[j].OrderTimestamp)
-	})
+	sortOrdersChronologically(orders)
 
 	for _, o := range orders {
 		if !domain.IsTerminal(o.Status) {
@@ -346,12 +341,7 @@ func (p *Poller) ReconcileFollower(ctx context.Context, followerID uuid.UUID) er
 	}
 
 	// Sort orders chronologically (oldest first).
-	sort.SliceStable(orders, func(i, j int) bool {
-		if orders[i].OrderTimestamp.IsZero() || orders[j].OrderTimestamp.IsZero() {
-			return false
-		}
-		return orders[i].OrderTimestamp.Before(orders[j].OrderTimestamp)
-	})
+	sortOrdersChronologically(orders)
 
 	for _, o := range orders {
 		if !domain.IsTerminal(o.Status) {
@@ -374,6 +364,19 @@ func (p *Poller) ReconcileFollower(ctx context.Context, followerID uuid.UUID) er
 		}
 	}
 	return nil
+}
+
+// sortOrdersChronologically orders broker fills oldest-first while keeping zero timestamps last.
+func sortOrdersChronologically(orders []broker.Order) {
+	sort.SliceStable(orders, func(i, j int) bool {
+		if orders[i].OrderTimestamp.IsZero() {
+			return false
+		}
+		if orders[j].OrderTimestamp.IsZero() {
+			return true
+		}
+		return orders[i].OrderTimestamp.Before(orders[j].OrderTimestamp)
+	})
 }
 
 // Run executes reconciliation cycles continuously until ctx is cancelled.
