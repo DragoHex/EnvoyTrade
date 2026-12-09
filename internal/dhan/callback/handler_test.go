@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"envoytrade/internal/dhan"
 	dhancallback "envoytrade/internal/dhan/callback"
@@ -211,5 +212,46 @@ func TestHandler_NegativeAndEdgeCases(t *testing.T) {
 	}
 	if len(masterQueue.published) != 0 {
 		t.Errorf("expected non-terminal status to be dropped, got %d", len(masterQueue.published))
+	}
+}
+
+func TestHandler_OrderTimestampPrecedence(t *testing.T) {
+	masterID := uuid.New()
+	masterQueue := &fakePublisher[domain.MasterFill]{}
+	resolver := setupTestResolver(t)
+
+	handler := &dhancallback.Handler{
+		Accounts:    fakeAccounts{id: masterID, role: "master"},
+		MasterFills: masterQueue,
+		Resolver:    resolver,
+	}
+
+	body, _ := json.Marshal(map[string]any{
+		"dhanClientId":    "1000000001",
+		"orderId":         "DHAN_PB_TS_1",
+		"orderStatus":     "TRADED",
+		"transactionType": "SELL",
+		"exchangeSegment": "NSE_EQ",
+		"productType":     "CNC",
+		"orderType":       "LIMIT",
+		"securityId":      "11536",
+		"quantity":        10,
+		"filledQty":       10,
+		"createTime":      "2026-12-09 10:00:00",
+		"exchangeTime":    "2026-12-09 13:10:00",
+		"updateTime":      "2026-12-09 13:15:30",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/broker-callback/dhan", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got status %d, want 200", rec.Code)
+	}
+	if len(masterQueue.published) != 1 {
+		t.Fatalf("expected 1 fill, got %d", len(masterQueue.published))
+	}
+	want := time.Date(2026, 12, 9, 13, 15, 30, 0, domain.IST)
+	if !masterQueue.published[0].OrderTimestamp.Equal(want) {
+		t.Errorf("OrderTimestamp = %v, want %v (UpdateTime)", masterQueue.published[0].OrderTimestamp, want)
 	}
 }

@@ -45,6 +45,7 @@ type dhanPostbackPayload struct {
 	AverageTradedPrice decimal.Decimal `json:"averageTradedPrice"`
 	CreateTime         string          `json:"createTime"`
 	UpdateTime         string          `json:"updateTime"`
+	ExchangeTime       string          `json:"exchangeTime"`
 }
 
 // Handler is an http.Handler for Dhan's webhook postback.
@@ -144,7 +145,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	raw, _ := json.Marshal(p)
 
-	ts := domain.ParseIST(p.CreateTime)
+	ts := domain.ParseFirstIST(p.UpdateTime, p.ExchangeTime, p.CreateTime)
 	if ts.IsZero() {
 		ts = domain.NowIST()
 	}

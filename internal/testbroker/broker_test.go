@@ -6,8 +6,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"envoytrade/internal/broker"
+	"envoytrade/internal/domain"
 )
 
 func TestBroker_PlaceOrder_Success(t *testing.T) {
@@ -267,6 +269,66 @@ func TestBroker_GetOrders_And_History(t *testing.T) {
 	}
 	if len(openOrders) != 1 || openOrders[0].OrderID != "TB_ORD_2" {
 		t.Fatalf("expected 1 open order (TB_ORD_2), got %+v", openOrders)
+	}
+}
+
+func TestBroker_GetOrders_OrderTimestampPrecedence(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{
+			"status": "success",
+			"data": [
+				{
+					"order_id": "TB_LIMIT_FILLED",
+					"tradingsymbol": "NIFTY26DECFUT",
+					"exchange": "NFO",
+					"transaction_type": "SELL",
+					"product": "NRML",
+					"order_type": "LIMIT",
+					"status": "COMPLETE",
+					"quantity": 65,
+					"filled_quantity": 65,
+					"order_timestamp": "2026-12-09 10:00:00",
+					"exchange_timestamp": "2026-12-09 10:00:01",
+					"exchange_update_timestamp": "2026-12-09 14:45:00"
+				},
+				{
+					"order_id": "TB_NO_UPDATE_TS",
+					"tradingsymbol": "NIFTY26DECFUT",
+					"exchange": "NFO",
+					"transaction_type": "BUY",
+					"product": "NRML",
+					"order_type": "LIMIT",
+					"status": "COMPLETE",
+					"quantity": 65,
+					"filled_quantity": 65,
+					"order_timestamp": "2026-12-09 14:30:00",
+					"exchange_timestamp": "2026-12-09 10:00:01",
+					"exchange_update_timestamp": ""
+				}
+			]
+		}`))
+	}))
+	defer server.Close()
+
+	b := NewLiveBroker("key1", "tok1", server.URL, nil)
+	orders, err := b.GetOrders(context.Background())
+	if err != nil {
+		t.Fatalf("GetOrders failed: %v", err)
+	}
+	if len(orders) != 2 {
+		t.Fatalf("got %d orders, want 2", len(orders))
+	}
+
+	wantUpdate := time.Date(2026, 12, 9, 14, 45, 0, 0, domain.IST)
+	if !orders[0].OrderTimestamp.Equal(wantUpdate) {
+		t.Errorf("orders[0].OrderTimestamp = %v, want %v", orders[0].OrderTimestamp, wantUpdate)
+	}
+
+	wantOrderTS := time.Date(2026, 12, 9, 14, 30, 0, 0, domain.IST)
+	if !orders[1].OrderTimestamp.Equal(wantOrderTS) {
+		t.Errorf("orders[1].OrderTimestamp = %v, want %v", orders[1].OrderTimestamp, wantOrderTS)
 	}
 }
 

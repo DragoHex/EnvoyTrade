@@ -8,6 +8,7 @@ import (
 
 	"envoytrade/internal/broker"
 	"envoytrade/internal/domain"
+	"envoytrade/internal/kite/callback"
 
 	"github.com/shopspring/decimal"
 	kiteconnect "github.com/zerodha/gokiteconnect/v4"
@@ -146,7 +147,7 @@ func toBrokerOrder(o kiteconnect.Order) broker.Order {
 		Price:           decimal.NewFromFloat(o.Price),
 		TriggerPrice:    decimal.NewFromFloat(o.TriggerPrice),
 		AveragePrice:    decimal.NewFromFloat(o.AveragePrice),
-		OrderTimestamp:  o.OrderTimestamp.Time,
+		OrderTimestamp:  callback.EffectiveOrderTimestamp(o),
 		Tag:             o.Tag,
 		RawPayload:      raw,
 	}

@@ -196,7 +196,7 @@ func toBrokerOrder(o models.OrderResponse) broker.Order {
 	triggerPrice, _ := o.TriggerPrice.Float64()
 	avgPrice, _ := o.AverageTradedPrice.Float64()
 
-	ts := domain.ParseIST(o.CreateTime)
+	ts := domain.ParseFirstIST(o.UpdateTime, o.ExchangeTime, o.CreateTime)
 
 	exchange := "NSE"
 	if strings.HasPrefix(o.ExchangeSegment, "BSE") {
