@@ -104,6 +104,12 @@ Every broker maintains unique symbol naming conventions, exchange segment identi
   - On reconnection, execute `catchUp(ctx)` (`reconciler.ReconcileMaster`) to reconcile missed fills via REST.
 - [ ] **Goroutine Leak Prevention**:
   - `Stop()` must cleanly close the WebSocket and cancel background goroutines. Verify with `go.uber.org/goleak` in unit tests.
+- [ ] **Keepalive & Error Visibility**:
+  - Implement WebSocket `Ping`/`Pong` keepalive (`SetPingHandler` + periodic `PingMessage`) instead of idle kill timers.
+  - Never swallow startup dial/auth errors silently; log failures and retry with backoff.
+- [ ] **Live Account WebSocket Validation** *(when broker supports WS)*:
+  - Verify against a **live broker account** (provided by the user) that the WebSocket connects to the real order-update endpoint, completes auth/login handshake, stays open across idle intervals, and logs `"connected"`.
+  - Never treat working fan-out alone as proof WS works — `recon` polling acts as a fallback and can mask silent WS failures.
 
 ---
 
