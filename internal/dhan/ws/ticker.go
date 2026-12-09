@@ -2,18 +2,31 @@ package ws
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"math/rand"
 	"strings"
 	"sync"
 	"time"
 
+	"envoytrade/internal/dhan"
+	dhancallback "envoytrade/internal/dhan/callback"
 	"envoytrade/internal/domain"
 	"envoytrade/internal/queue"
 	"envoytrade/internal/ticker"
 
-	dhanticker "github.com/DragoHex/godhan/ticker"
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/shopspring/decimal"
+)
+
+const (
+	// DefaultOrderUpdateURL is DhanHQ v2 Live Order Update WebSocket endpoint.
+	DefaultOrderUpdateURL = "wss://api-order-update.dhan.co"
+	defaultPingInterval   = 30 * time.Second
+	maxReconnectBackoff   = 30 * time.Second
 )
 
 // SymbolResolver maps Dhan's (exchangeSegment, securityID) to canonical (exchange, tradingsymbol).
@@ -31,20 +44,73 @@ func WithFeedURL(feedURL string) MasterTickerOption {
 	}
 }
 
-// MasterTicker manages a direct WebSocket connection to Dhan's real-time feed for a master account.
-type MasterTicker struct {
-	clientID    string
-	accessToken string
-	masterID    uuid.UUID
-	queue       queue.Publisher[domain.MasterFill]
-	resolver    SymbolResolver
-	catchUp     func(context.Context) error
-	logger      *slog.Logger
-	feedURL     string
+// WithPingInterval overrides the WebSocket Ping keepalive interval (used in tests).
+func WithPingInterval(d time.Duration) MasterTickerOption {
+	return func(t *MasterTicker) {
+		if d > 0 {
+			t.pingInterval = d
+		}
+	}
+}
 
-	client *dhanticker.Ticker
-	cancel context.CancelFunc
+type dhanLoginReq struct {
+	LoginReq dhanLoginPayload `json:"LoginReq"`
+	UserType string           `json:"UserType"`
+}
+
+type dhanLoginPayload struct {
+	MsgCode  int    `json:"MsgCode"`
+	ClientID string `json:"ClientId"`
+	Token    string `json:"Token"`
+}
+
+type dhanOrderAlertEnvelope struct {
+	Type string              `json:"Type"`
+	Data dhanOrderAlertData  `json:"Data"`
+}
+
+type dhanOrderAlertData struct {
+	ClientID        string          `json:"ClientId"`
+	OrderNo         string          `json:"OrderNo"`
+	ExchOrderNo     string          `json:"ExchOrderNo"`
+	CorrelationID   string          `json:"CorrelationId"`
+	Exchange        string          `json:"Exchange"`
+	Segment         string          `json:"Segment"`
+	SecurityID      string          `json:"SecurityId"`
+	TradingSymbol   string          `json:"TradingSymbol"`
+	Product         string          `json:"Product"`
+	TxnType         string          `json:"TxnType"`
+	OrderType       string          `json:"OrderType"`
+	Validity        string          `json:"Validity"`
+	Quantity        int32           `json:"Quantity"`
+	TradedQty       int32           `json:"TradedQty"`
+	Price           decimal.Decimal `json:"Price"`
+	TriggerPrice    decimal.Decimal `json:"TriggerPrice"`
+	TradedPrice     decimal.Decimal `json:"TradedPrice"`
+	AvgTradedPrice  decimal.Decimal `json:"AvgTradedPrice"`
+	Status          string          `json:"Status"`
+	OrderDateTime   string          `json:"OrderDateTime"`
+	LastUpdatedTime string          `json:"LastUpdatedTime"`
+	Remarks         string          `json:"Remarks"`
+}
+
+// MasterTicker manages a direct WebSocket connection to Dhan's Live Order Update stream for a master account.
+type MasterTicker struct {
+	clientID     string
+	accessToken  string
+	masterID     uuid.UUID
+	queue        queue.Publisher[domain.MasterFill]
+	resolver     SymbolResolver
+	catchUp      func(context.Context) error
+	logger       *slog.Logger
+	feedURL      string
+	pingInterval time.Duration
+
 	mu     sync.Mutex
+	conn   *websocket.Conn
+	cancel context.CancelFunc
+	closed bool
+	wg     sync.WaitGroup
 }
 
 // NewMasterTicker creates a new initialized MasterTicker.
@@ -58,16 +124,21 @@ func NewMasterTicker(
 	opts ...MasterTickerOption,
 ) *MasterTicker {
 	t := &MasterTicker{
-		clientID:    clientID,
-		accessToken: accessToken,
-		masterID:    masterID,
-		queue:       queue,
-		resolver:    resolver,
-		logger:      logger,
+		clientID:     clientID,
+		accessToken:  accessToken,
+		masterID:     masterID,
+		queue:        queue,
+		resolver:     resolver,
+		logger:       logger,
+		feedURL:      DefaultOrderUpdateURL,
+		pingInterval: defaultPingInterval,
 	}
 
 	for _, opt := range opts {
 		opt(t)
+	}
+	if strings.TrimSpace(t.feedURL) == "" {
+		t.feedURL = DefaultOrderUpdateURL
 	}
 
 	return t
@@ -87,138 +158,337 @@ func (t *MasterTicker) SetCatchUpHook(hook func(context.Context) error) {
 	t.catchUp = hook
 }
 
-// Start initiates the WebSocket reader and reconnect watchdog loops in the background.
+// Start initiates the WebSocket reader, keepalive, and reconnect loop in the background.
 func (t *MasterTicker) Start(ctx context.Context) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	var tickerOpts []dhanticker.TickerOption
-	if t.feedURL != "" {
-		tickerOpts = append(tickerOpts, dhanticker.WithTickerURI(t.feedURL))
-	}
-
-	client := dhanticker.NewTicker(t.clientID, t.accessToken, tickerOpts...)
-	t.client = client
-
-	client.OnConnect(func() {
-		t.log().Info("dhan ws: master ticker connected", "master_id", t.masterID)
-	})
-
-	client.OnOrderUpdate(func(update dhanticker.OrderUpdate) {
-		t.handleOrderUpdate(update)
-	})
-
-	client.OnReconnect(func(attempt int, delay time.Duration) {
-		t.log().Info("dhan ws: master ticker reconnected", "master_id", t.masterID, "attempt", attempt)
-		t.mu.Lock()
-		hook := t.catchUp
-		t.mu.Unlock()
-		if hook != nil {
-			go func() {
-				if err := hook(context.Background()); err != nil {
-					t.log().Warn("dhan ws: catch-up hook failed", "error", err)
-				}
-			}()
-		}
-	})
-
-	client.OnError(func(err error) {
-		t.log().Warn("dhan ws: ticker error", "error", err)
-	})
-
 	runCtx, cancel := context.WithCancel(ctx)
 	t.cancel = cancel
+	t.closed = false
+	t.wg.Add(1)
+	t.mu.Unlock()
 
-	go func() {
-		_ = client.ServeWithContext(runCtx)
-	}()
+	go t.serveLoop(runCtx)
 }
 
-// Stop closes the WebSocket connection and terminates the reader goroutine.
+// Stop closes the WebSocket connection and waits for all background goroutines to exit.
 func (t *MasterTicker) Stop() error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
+	t.closed = true
 	if t.cancel != nil {
 		t.cancel()
+		t.cancel = nil
 	}
-	if t.client != nil {
-		_ = t.client.Close()
+	if t.conn != nil {
+		_ = t.conn.Close()
+		t.conn = nil
 	}
+	t.mu.Unlock()
+
+	t.wg.Wait()
 	return nil
 }
 
-func (t *MasterTicker) handleOrderUpdate(update dhanticker.OrderUpdate) {
-	status := strings.ToUpper(strings.TrimSpace(update.OrderStatus))
-	var canonicalStatus string
-	switch status {
-	case "TRADED":
-		canonicalStatus = domain.TerminalComplete
-	case "REJECTED":
-		canonicalStatus = domain.TerminalRejected
-	case "CANCELLED", "CANCELED":
-		canonicalStatus = domain.TerminalCancelled
-	default:
-		// Drop non-terminal intermediate updates (e.g. TRANSIT, PENDING)
+func (t *MasterTicker) isStopped(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	t.mu.Lock()
+	closed := t.closed
+	t.mu.Unlock()
+	return closed
+}
+
+func (t *MasterTicker) serveLoop(ctx context.Context) {
+	defer t.wg.Done()
+
+	backoff := time.Second
+	connectedOnce := false
+
+	for !t.isStopped(ctx) {
+		err := t.connectAndRead(ctx, &connectedOnce)
+		if t.isStopped(ctx) {
+			return
+		}
+		if err != nil {
+			t.log().Warn("dhan ws: connection closed or failed", "master_id", t.masterID, "error", err)
+		}
+
+		delay := backoff + time.Duration(rand.Intn(500))*time.Millisecond
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+
+		backoff *= 2
+		if backoff > maxReconnectBackoff {
+			backoff = maxReconnectBackoff
+		}
+	}
+}
+
+func (t *MasterTicker) connectAndRead(ctx context.Context, connectedOnce *bool) error {
+	dialer := &websocket.Dialer{
+		HandshakeTimeout: 10 * time.Second,
+	}
+
+	conn, _, err := dialer.DialContext(ctx, t.feedURL, nil)
+	if err != nil {
+		return fmt.Errorf("dial websocket: %w", err)
+	}
+
+	t.mu.Lock()
+	if t.closed || ctx.Err() != nil {
+		t.mu.Unlock()
+		_ = conn.Close()
+		return nil
+	}
+	t.conn = conn
+	t.mu.Unlock()
+
+	defer func() {
+		t.mu.Lock()
+		if t.conn == conn {
+			t.conn = nil
+		}
+		t.mu.Unlock()
+		_ = conn.Close()
+	}()
+
+	conn.SetPingHandler(func(appData string) error {
+		return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(time.Second))
+	})
+
+	loginPayload, err := json.Marshal(dhanLoginReq{
+		LoginReq: dhanLoginPayload{
+			MsgCode:  42,
+			ClientID: t.clientID,
+			Token:    t.accessToken,
+		},
+		UserType: "SELF",
+	})
+	if err != nil {
+		return fmt.Errorf("marshal LoginReq: %w", err)
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := conn.WriteMessage(websocket.TextMessage, loginPayload); err != nil {
+		return fmt.Errorf("send LoginReq: %w", err)
+	}
+	_ = conn.SetWriteDeadline(time.Time{})
+
+	if !*connectedOnce {
+		*connectedOnce = true
+		t.log().Info("dhan ws: master ticker connected", "master_id", t.masterID)
+	} else {
+		t.log().Info("dhan ws: master ticker reconnected", "master_id", t.masterID)
+		t.triggerCatchUp(ctx)
+	}
+
+	readDone := make(chan struct{})
+	var pingWG sync.WaitGroup
+	pingWG.Add(1)
+	go func() {
+		defer pingWG.Done()
+		t.pingLoop(ctx, conn, readDone)
+	}()
+
+	defer func() {
+		close(readDone)
+		pingWG.Wait()
+	}()
+
+	for {
+		if t.isStopped(ctx) {
+			return nil
+		}
+		msgType, msg, err := conn.ReadMessage()
+		if err != nil {
+			if t.isStopped(ctx) {
+				return nil
+			}
+			return fmt.Errorf("read message: %w", err)
+		}
+
+		switch msgType {
+		case websocket.BinaryMessage:
+			if len(msg) >= 5 && msg[0] == 50 {
+				code := binary.LittleEndian.Uint16(msg[3:5])
+				return fmt.Errorf("server disconnect (code=%d)", code)
+			}
+		case websocket.TextMessage:
+			t.handleTextMessage(msg)
+		}
+	}
+}
+
+func (t *MasterTicker) pingLoop(ctx context.Context, conn *websocket.Conn, readDone <-chan struct{}) {
+	ticker := time.NewTicker(t.pingInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-readDone:
+			return
+		case <-ticker.C:
+			if err := conn.WriteControl(websocket.PingMessage, []byte("keepalive"), time.Now().Add(2*time.Second)); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (t *MasterTicker) triggerCatchUp(ctx context.Context) {
+	t.mu.Lock()
+	hook := t.catchUp
+	t.mu.Unlock()
+	if hook == nil {
 		return
 	}
 
+	t.wg.Add(1)
+	go func() {
+		defer t.wg.Done()
+		if err := hook(ctx); err != nil && !t.isStopped(ctx) {
+			t.log().Warn("dhan ws: catch-up hook failed", "master_id", t.masterID, "error", err)
+		}
+	}()
+}
+
+func (t *MasterTicker) handleTextMessage(msg []byte) {
+	var env dhanOrderAlertEnvelope
+	if err := json.Unmarshal(msg, &env); err != nil {
+		t.log().Debug("dhan ws: ignoring malformed text frame", "master_id", t.masterID, "error", err)
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(env.Type), "order_alert") {
+		return
+	}
+	t.handleOrderAlert(env.Data, msg)
+}
+
+func (t *MasterTicker) handleOrderAlert(data dhanOrderAlertData, raw []byte) {
+	canonicalStatus := mapOrderAlertStatus(data.Status)
+	if !domain.IsTerminal(canonicalStatus) {
+		return
+	}
+
+	exSegment := dhan.MapExchangeSegment(data.Exchange, data.Segment)
 	var exchange, symbol string
-	if t.resolver != nil && update.ExchangeSegment != "" && update.SecurityID != "" {
-		if ex, sym, err := t.resolver.ResolveToSymbol(update.ExchangeSegment, update.SecurityID); err == nil {
+	if t.resolver != nil && exSegment != "" && data.SecurityID != "" {
+		if ex, sym, err := t.resolver.ResolveToSymbol(exSegment, data.SecurityID); err == nil {
 			exchange = ex
 			symbol = sym
 		}
 	}
 	if symbol == "" {
-		symbol = update.TradingSymbol
+		symbol = data.TradingSymbol
 	}
 	if exchange == "" {
-		exchange = "NSE"
-		if strings.HasPrefix(update.ExchangeSegment, "BSE") {
-			exchange = "BSE"
-		} else if strings.HasPrefix(update.ExchangeSegment, "MCX") {
-			exchange = "MCX"
-		}
-		if strings.Contains(update.ExchangeSegment, "FNO") && exchange == "NSE" {
-			exchange = "NFO"
-		}
+		exchange = normalizeDhanExchange(data.Exchange, data.Segment)
 	}
 
-	raw, _ := json.Marshal(update)
-
-	ts := domain.ParseIST(update.CreateTime)
+	ts := domain.ParseFirstIST(data.LastUpdatedTime, data.OrderDateTime)
 	if ts.IsZero() {
 		ts = domain.NowIST()
 	}
 
-	avgPrice := update.AverageTradedPrice
-	if avgPrice.IsZero() && !update.Price.IsZero() {
-		avgPrice = update.Price
+	avgPrice := data.AvgTradedPrice
+	if avgPrice.IsZero() && !data.TradedPrice.IsZero() {
+		avgPrice = data.TradedPrice
+	}
+	if avgPrice.IsZero() && !data.Price.IsZero() {
+		avgPrice = data.Price
 	}
 
 	fill := domain.MasterFill{
 		MasterID:        t.masterID,
-		BrokerOrderID:   update.OrderID,
+		BrokerOrderID:   data.OrderNo,
 		Exchange:        exchange,
 		Tradingsymbol:   symbol,
-		TransactionType: update.TransactionType,
-		Product:         update.ProductType,
-		OrderType:       update.OrderType,
-		FilledQuantity:  int(update.FilledQty),
-		Price:           update.Price,
-		TriggerPrice:    update.TriggerPrice,
+		TransactionType: normalizeDhanTxnType(data.TxnType),
+		Product:         normalizeDhanProduct(data.Product),
+		OrderType:       normalizeDhanOrderType(data.OrderType),
+		FilledQuantity:  int(data.TradedQty),
+		Price:           data.Price,
+		TriggerPrice:    data.TriggerPrice,
 		AveragePrice:    avgPrice,
 		Status:          canonicalStatus,
 		OrderTimestamp:  ts,
 		RawPayload:      raw,
-		Tag:             update.CorrelationID,
+		Tag:             data.CorrelationID,
 	}
 
 	if t.queue != nil {
 		if err := t.queue.Publish(context.Background(), fill); err != nil {
-			t.log().Warn("dhan ws: failed to publish master fill", "error", err)
+			t.log().Warn("dhan ws: failed to publish master fill", "master_id", t.masterID, "error", err)
 		}
+	}
+}
+
+func mapOrderAlertStatus(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if s == "FILLED" {
+		return domain.TerminalComplete
+	}
+	return dhancallback.MapTerminalStatus(s)
+}
+
+func normalizeDhanExchange(exchange, segment string) string {
+	ex := strings.ToUpper(strings.TrimSpace(exchange))
+	seg := strings.ToUpper(strings.TrimSpace(segment))
+	if ex == "NSE" && (seg == "F" || seg == "D") {
+		return "NFO"
+	}
+	if ex != "" {
+		return ex
+	}
+	return "NSE"
+}
+
+func normalizeDhanTxnType(txn string) string {
+	switch strings.ToUpper(strings.TrimSpace(txn)) {
+	case "B", "BUY":
+		return "BUY"
+	case "S", "SELL":
+		return "SELL"
+	default:
+		return strings.ToUpper(strings.TrimSpace(txn))
+	}
+}
+
+func normalizeDhanProduct(product string) string {
+	switch strings.ToUpper(strings.TrimSpace(product)) {
+	case "C", "CNC":
+		return "CNC"
+	case "I", "INTRA", "INTRADAY":
+		return "INTRADAY"
+	case "M", "MARGIN":
+		return "MARGIN"
+	case "F", "MTF":
+		return "MTF"
+	case "CO":
+		return "CO"
+	case "BO":
+		return "BO"
+	default:
+		return strings.ToUpper(strings.TrimSpace(product))
+	}
+}
+
+func normalizeDhanOrderType(orderType string) string {
+	switch strings.ToUpper(strings.TrimSpace(orderType)) {
+	case "LMT", "LIMIT":
+		return "LIMIT"
+	case "MKT", "MARKET":
+		return "MARKET"
+	case "SL", "STOP_LOSS":
+		return "STOP_LOSS"
+	case "SLM", "SL-M", "STOP_LOSS_MARKET":
+		return "STOP_LOSS_MARKET"
+	default:
+		return strings.ToUpper(strings.TrimSpace(orderType))
 	}
 }
 
@@ -239,13 +509,13 @@ func NewTickerFactory(queue queue.Publisher[domain.MasterFill], resolver SymbolR
 	}
 }
 
-// SetFeedURL overrides default Dhan feed URL for testing.
+// SetFeedURL overrides default Dhan order-update URL for testing.
 func (f *TickerFactory) SetFeedURL(url string) {
 	f.feedURL = url
 }
 
 // CreateTicker creates an isolated direct WebSocket ticker for a Dhan master account.
-// If auth credentials (ApiKey or AccessToken) are missing, it returns nil, nil to skip.
+// If auth credentials (BrokerAccountID/ApiKey or AccessToken) are missing, it returns nil, nil to skip.
 func (f *TickerFactory) CreateTicker(
 	ctx context.Context,
 	masterID uuid.UUID,
@@ -262,7 +532,7 @@ func (f *TickerFactory) CreateTicker(
 		return nil, nil
 	}
 
-	opts := []MasterTickerOption{}
+	var opts []MasterTickerOption
 	if f.feedURL != "" {
 		opts = append(opts, WithFeedURL(f.feedURL))
 	}

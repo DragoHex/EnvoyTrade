@@ -68,7 +68,7 @@ func MapExchangeSegment(exchange, segment string) string {
 	switch exch {
 	case "NSE":
 		switch seg {
-		case "D":
+		case "D", "F":
 			return "NSE_FNO"
 		case "C":
 			return "NSE_CURRENCY"
@@ -79,7 +79,7 @@ func MapExchangeSegment(exchange, segment string) string {
 		}
 	case "BSE":
 		switch seg {
-		case "D":
+		case "D", "F":
 			return "BSE_FNO"
 		case "C":
 			return "BSE_CURRENCY"
@@ -91,7 +91,7 @@ func MapExchangeSegment(exchange, segment string) string {
 	case "MCX":
 		return "MCX_COMM"
 	default:
-		if seg == "D" {
+		if seg == "D" || seg == "F" {
 			return exch + "_FNO"
 		}
 		if seg == "M" {
