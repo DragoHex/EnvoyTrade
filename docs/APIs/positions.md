@@ -109,8 +109,69 @@ Flattens open positions strictly for one designated account. Master and peer fol
 
 ---
 
-## 3. Error Responses
+## 3. Exit Single Open Position
 
-- `400 Bad Request`: Invalid UUID format or malformed JSON body.
-- `401 Unauthorized`: Missing or invalid session cookie / token.
-- `404 Not Found`: Group or account ID does not exist.
+Exits a single open `(instrument, product)` position from an account's expanded Open Positions table.
+
+### `POST /api/v1/accounts/{account_id}/positions/exit`
+
+**Parameters**:
+- `account_id` (path, UUID, required): The ID of the master or follower account.
+
+**Request Body** (JSON, required):
+```json
+{
+  "instrument": "RELIANCE",
+  "product": "MIS"
+}
+```
+*Note: Both `instrument` and `product` are required non-empty strings. Product matching is broker-agnostic (`MIS` $\leftrightarrow$ `INTRADAY`, `NRML` $\leftrightarrow$ `MARGIN`, `CNC`, `MTF`), ensuring exiting `RELIANCE (MIS)` leaves `RELIANCE (CNC)` untouched.*
+
+**Behavior**:
+1. **Role Scope**:
+   - **Follower account**: Exits strictly the matching `(instrument, product)` position on that designated follower account. Manual single-position exit is **permitted even when copy-trading is disabled (`enabled=false`)**. Master and peer followers are unaffected.
+   - **Master account**: Exits the matching `(instrument, product)` position on the master account AND cascades concurrently to each **enabled** follower in the master's group using **Model B (Position-Capped `clone_factor` scaling)**: computes `SizeOrder(|masterExitedQty|, cloneFactor, lotSize, maxQtyPerOrder)` and caps at the follower's live same-direction position `min(scaledQty, |followerLiveQty|)` (leaving extra manual follower lots intact, never flipping short, and skipping disabled followers). Does not clear `has_imbalance` because other positions may remain drifted.
+2. **Pre-Exit Safety**: Cancels pending open orders matching `(instrument, product)` on target account(s) before placing exit orders.
+3. **Flattening**: Reads live broker positions and places opposite `MARKET` counter-orders (`SELL` for `qty > 0`, `BUY` for `qty < 0`) tagged `sqoff-m-...` / `sqoff-f-...` so `engine.HandleMasterFill` skips copy fan-out and avoids double execution.
+4. **Portfolio Cache**: Syncs local database portfolio cache (`account_positions`, `account_margins`) for all affected accounts.
+
+**Response** (`200 OK`):
+```json
+{
+  "action": "position_exit",
+  "status": "completed",
+  "account_id": "a5183e89-6cb2-4d32-91a2-6dc525570185",
+  "role": "follower",
+  "followers_affected": 1,
+  "cancelled_orders": 1,
+  "positions_squared_off": 1,
+  "orders": [
+    {
+      "account_id": "a5183e89-6cb2-4d32-91a2-6dc525570185",
+      "role": "follower",
+      "broker_order_id": "TB_ORD_103",
+      "exchange": "NSE",
+      "tradingsymbol": "RELIANCE",
+      "product": "MIS",
+      "side": "SELL",
+      "quantity": 5,
+      "status": "placed"
+    }
+  ],
+  "errors": []
+}
+```
+
+**Status Values**:
+- `completed`: Matching position(s) and orders placed successfully.
+- `partial`: At least one account/order experienced a broker error, while peer accounts were still processed (`errors: [...]`).
+- `empty`: No matching non-zero open position found on target account(s) (portfolio cache synced).
+
+---
+
+## 4. Error Responses
+
+- `400 Bad Request`: Invalid UUID format, malformed JSON body, missing `instrument` or `product`, or account lacks a required static proxy IP (`ErrUnproxiedNotAllowed` / `ErrIPRequired`).
+- `401 Unauthorized`: Missing/invalid session cookie, or broker credentials/token expired (`ErrAuthExpired`).
+- `404 Not Found`: Group or account ID does not exist (or is outside the authenticated user's tenant scope).
+- `502 Bad Gateway`: Upstream broker API unreachable (`ErrBrokerUnreachable`).

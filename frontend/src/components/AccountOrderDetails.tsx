@@ -3,6 +3,7 @@ import { createStore, reconcile } from 'solid-js/store'
 import {
   getAccountOrders,
   postAction,
+  exitAccountPosition,
   type AccountSummaryMetrics,
   type TabCounts,
   type PaginationInfo,
@@ -12,7 +13,7 @@ import {
   type AccountOrdersResponse,
 } from '../api'
 import { isOrdersDataEqual } from '../utils/ordersDiff'
-import { registerSyncSubscriber } from '../utils/syncBus'
+import { registerSyncSubscriber, triggerSyncNow } from '../utils/syncBus'
 import { formatISTDateTime } from '../utils/time'
 import {
   ExitSquareIcon,
@@ -21,6 +22,8 @@ import {
   SyncIcon,
 } from './icons'
 import { EmptyState } from './EmptyState'
+import { ExitPositionModal } from './ExitPositionModal'
+import { ResultToast, type ToastResult } from './ResultToast'
 import { MtmBreakdownPopover } from './MtmBreakdownPopover'
 import { MarginBreakdownPopover } from './MarginBreakdownPopover'
 
@@ -36,10 +39,12 @@ interface AccountOrderDetailsProps {
   accountId: string
   accountName?: string
   brokerAccountId?: string
+  isMaster?: boolean
   onClose?: () => void
   onEditCredentials?: () => void
   isExpanded?: boolean
   onSummaryChange?: (summary: AccountSummaryMetrics) => void
+  onPositionExited?: () => void | Promise<void>
 }
 
 function toNumber(val: unknown, fallback = 0): number {
@@ -127,6 +132,35 @@ export function AccountOrderDetails(props: AccountOrderDetailsProps) {
   const [hasLoaded, setHasLoaded] = createSignal<boolean>(false)
   const [syncing, setSyncing] = createSignal<boolean>(false)
   const [syncError, setSyncError] = createSignal<string | null>(null)
+  const [exitTarget, setExitTarget] = createSignal<PositionItem | null>(null)
+  const [exitToast, setExitToast] = createSignal<ToastResult | null>(null)
+  let exitToastTimer: ReturnType<typeof setTimeout> | undefined
+  onCleanup(() => clearTimeout(exitToastTimer))
+
+  const showExitToast = (result: ToastResult) => {
+    setExitToast(result)
+    clearTimeout(exitToastTimer)
+    exitToastTimer = setTimeout(() => setExitToast(null), 4000)
+  }
+
+  const handleConfirmExitPosition = async (pos: PositionItem) => {
+    const res = await exitAccountPosition(props.accountId, {
+      instrument: pos.instrument,
+      product: pos.product,
+    })
+    setExitTarget(null)
+    if (res.status === 'partial') {
+      const errDetail = (res as { errors?: string[] }).errors?.[0] || 'One or more accounts failed during exit.'
+      showExitToast({ kind: 'error', message: `Partial exit for ${pos.instrument}: ${errDetail}` })
+    } else if ((res.status as string) === 'empty') {
+      showExitToast({ kind: 'success', message: `${pos.instrument} (${pos.product}) was already flat; portfolio synced.` })
+    } else {
+      showExitToast({ kind: 'success', message: `Exited ${pos.instrument} (${pos.product}).` })
+    }
+    await refetch()
+    triggerSyncNow()
+    await props.onPositionExited?.()
+  }
 
   const handleSync = async () => {
     setSyncing(true)
@@ -737,6 +771,8 @@ export function AccountOrderDetails(props: AccountOrderDetailsProps) {
                               class="table-action-icon-btn text-negative"
                               title="Exit Position"
                               aria-label="Exit Position"
+                              disabled={pos.qty === 0}
+                              onClick={() => setExitTarget(pos)}
                             >
                               <ExitSquareIcon />
                             </button>
@@ -1104,6 +1140,15 @@ export function AccountOrderDetails(props: AccountOrderDetailsProps) {
           </Show>
         </Show>
       </div>
+      <ExitPositionModal
+        open={exitTarget() !== null}
+        position={exitTarget()}
+        accountLabel={props.accountName || props.brokerAccountId || props.accountId}
+        isMaster={props.isMaster ?? ordersData()?.role === 'master'}
+        onConfirm={handleConfirmExitPosition}
+        onCancel={() => setExitTarget(null)}
+      />
+      <ResultToast result={exitToast()} onDismiss={() => setExitToast(null)} />
     </div>
   )
 }

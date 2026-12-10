@@ -12,6 +12,7 @@ import {
   fetchAvailableProxyIPs,
   squareOffGroup,
   squareOffAccount,
+  exitAccountPosition,
   getGroupRebalanceDiff,
   getAdminServiceStatus,
   postAdminKillSwitch,
@@ -304,6 +305,32 @@ describe('api client', () => {
     expect(url).toBe('/api/v1/accounts/acc-1/positions/square-off')
     expect(init.method).toBe('POST')
     expect(JSON.parse(init.body)).toEqual({})
+  })
+
+  it('exitAccountPosition sends POST /api/v1/accounts/:id/positions/exit and does not logout on 401', async () => {
+    const fakeResp = { accountId: 'acc-1', action: 'position_exit', status: 'completed', orders: [] }
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify(fakeResp), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    )
+
+    const result = await exitAccountPosition('acc-1', { instrument: 'RELIANCE', product: 'MIS' })
+    expect(result).toEqual(fakeResp)
+    const [url, init] = (globalThis.fetch as any).mock.calls[0]
+    expect(url).toBe('/api/v1/accounts/acc-1/positions/exit')
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(init.body)).toEqual({ instrument: 'RELIANCE', product: 'MIS' })
+
+    const onUnauthorized = vi.fn()
+    setOnUnauthorized(onUnauthorized)
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ error: 'domain: broker account login has expired' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    await expect(exitAccountPosition('acc-1', { instrument: 'RELIANCE', product: 'MIS' })).rejects.toThrow()
+    expect(onUnauthorized).not.toHaveBeenCalled()
+    setOnUnauthorized(null)
   })
 
   it('admin status and killswitch APIs send correct requests', async () => {

@@ -85,15 +85,7 @@ func (h *handlers) postAction(w http.ResponseWriter, r *http.Request) {
 		}
 		result, err := h.squareOffSvc.SquareOffAccount(r.Context(), id, nil)
 		if err != nil {
-			if errors.Is(err, domain.ErrNotFound) {
-				writeError(w, http.StatusNotFound, "account not found")
-				return
-			}
-			if errors.Is(err, domain.ErrAccountDisabled) {
-				writeError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeSquareOffError(w, "account not found", err)
 			return
 		}
 

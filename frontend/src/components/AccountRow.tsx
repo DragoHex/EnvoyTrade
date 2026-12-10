@@ -36,6 +36,7 @@ export function AccountRow(props: {
   onSquareOff: (symbols?: string[]) => void | Promise<void>
   onExitOpenOrders: () => void
   onEditAccount?: (accountId: string) => void
+  onPositionExited?: () => void | Promise<void>
 }) {
   const [pending, setPending] = createSignal<DestructiveAction>(null)
   const [toast, setToast] = createSignal<ToastResult | null>(null)
@@ -274,8 +275,10 @@ export function AccountRow(props: {
               accountId={props.follower.accountId}
               accountName={props.follower.name}
               brokerAccountId={props.follower.brokerAccountId}
+              isMaster={props.isMaster}
               isExpanded={expanded()}
               onSummaryChange={(s) => setLiveSummary(s)}
+              onPositionExited={props.onPositionExited}
             />
           </td>
         </tr>

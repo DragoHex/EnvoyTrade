@@ -15,6 +15,7 @@ export function GroupCard(props: {
   onRebalanceGroup?: (groupId: string, followerIds?: string[]) => Promise<void>
   onRebalanceAccount?: (accountId: string) => Promise<void>
   onEditAccount?: (accountId: string) => void
+  onPositionExited?: () => void | Promise<void>
 }) {
   const groupStatus = () => {
     if (props.status === 'error') return 'error'
@@ -57,6 +58,7 @@ export function GroupCard(props: {
         onRebalanceGroup={props.onRebalanceGroup}
         onRebalanceAccount={props.onRebalanceAccount}
         onEditAccount={props.onEditAccount}
+        onPositionExited={props.onPositionExited}
       />
     </section>
   )

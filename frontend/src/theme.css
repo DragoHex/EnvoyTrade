@@ -432,6 +432,8 @@ tr[data-testid='master-row'] td {
   min-width: 280px;
   max-width: calc(100vw - 2rem);
   box-sizing: border-box;
+  white-space: normal;
+  text-align: left;
 }
 .create-group-modal,
 .edit-group-modal {

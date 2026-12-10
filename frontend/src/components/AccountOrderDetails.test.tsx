@@ -1398,6 +1398,122 @@ it('locks column header widths with fixed table layout so headers do not shift a
     const dot = document.querySelector('.status-dot-offline')
     expect(dot).toBeInTheDocument()
   })
+
+  it('opens ExitPositionModal for specific (instrument, product) row and calls exitAccountPosition on confirm', async () => {
+    const getOrdersSpy = vi.spyOn(api, 'getAccountOrders').mockResolvedValue({
+      accountId: 'acc-exit-test',
+      role: 'follower',
+      summary: {
+        netQty: 15,
+        totalMtm: 500,
+        realizedPnl: 0,
+        accountValue: 100000,
+        status: 'online',
+      },
+      counts: {
+        openPositions: 2,
+        closedPositions: 0,
+        holdings: 0,
+        openOrders: 0,
+        closedOrders: 0,
+        rejectedOrders: 0,
+      },
+      pagination: { tab: 'open_positions', page: 1, limit: 10, totalCount: 2, totalPages: 1 },
+      openPositions: [
+        { product: 'MIS', instrument: 'RELIANCE', qty: 5, avgPrice: '2500', ltp: '2510', mtm: '50' },
+        { product: 'CNC', instrument: 'RELIANCE', qty: 10, avgPrice: '2480', ltp: '2510', mtm: '300' },
+      ],
+      closedPositions: [],
+      holdings: [],
+      openOrders: [],
+      closedOrders: [],
+      rejectedOrders: [],
+    })
+    const exitSpy = vi.spyOn(api, 'exitAccountPosition').mockResolvedValue({
+      accountId: 'acc-exit-test',
+      status: 'completed',
+      orders: [],
+    })
+    const onPositionExited = vi.fn()
+
+    render(() => (
+      <AccountOrderDetails
+        accountId="acc-exit-test"
+        accountName="Follower A"
+        isMaster={false}
+        onPositionExited={onPositionExited}
+      />
+    ))
+
+    const exitBtns = await screen.findAllByRole('button', { name: 'Exit Position' })
+    expect(exitBtns).toHaveLength(2)
+
+    // Click Exit Position on the first row (RELIANCE MIS)
+    await userEvent.click(exitBtns[0])
+    expect(exitSpy).not.toHaveBeenCalled()
+
+    const dialog = await screen.findByRole('dialog', { name: 'Confirm Exit Position' })
+    expect(within(dialog).getByText('MIS')).toBeInTheDocument()
+    expect(within(dialog).getByText('SELL 5 @ MARKET')).toBeInTheDocument()
+
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Confirm Exit' }))
+    expect(exitSpy).toHaveBeenCalledWith('acc-exit-test', {
+      instrument: 'RELIANCE',
+      product: 'MIS',
+    })
+    expect(await screen.findByText('Exited RELIANCE (MIS).')).toBeInTheDocument()
+    expect(onPositionExited).toHaveBeenCalled()
+    expect(getOrdersSpy.mock.calls.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('disables Exit Position button when qty is 0 and shows master cascade warning when isMaster=true', async () => {
+    vi.spyOn(api, 'getAccountOrders').mockResolvedValue({
+      accountId: 'master-exit-test',
+      role: 'master',
+      summary: {
+        netQty: -75,
+        totalMtm: 1000,
+        realizedPnl: 0,
+        accountValue: 500000,
+        status: 'online',
+      },
+      counts: {
+        openPositions: 2,
+        closedPositions: 0,
+        holdings: 0,
+        openOrders: 0,
+        closedOrders: 0,
+        rejectedOrders: 0,
+      },
+      pagination: { tab: 'open_positions', page: 1, limit: 10, totalCount: 2, totalPages: 1 },
+      openPositions: [
+        { product: 'NRML', instrument: 'NIFTY26OCTFUT', qty: -75, avgPrice: '25000', ltp: '24950', mtm: '3750' },
+        { product: 'CNC', instrument: 'INFY', qty: 0, avgPrice: '1500', ltp: '1500', mtm: '0' },
+      ],
+      closedPositions: [],
+      holdings: [],
+      openOrders: [],
+      closedOrders: [],
+      rejectedOrders: [],
+    })
+
+    render(() => (
+      <AccountOrderDetails
+        accountId="master-exit-test"
+        accountName="Master 1"
+        isMaster={true}
+      />
+    ))
+
+    const exitBtns = await screen.findAllByRole('button', { name: 'Exit Position' })
+    expect(exitBtns[0]).not.toBeDisabled()
+    expect(exitBtns[1]).toBeDisabled()
+
+    await userEvent.click(exitBtns[0])
+    const dialog = await screen.findByRole('dialog', { name: 'Confirm Exit Position' })
+    expect(within(dialog).getByText(/exit the proportional quantity \(scaled by clone factor/i)).toBeInTheDocument()
+    expect(within(dialog).getByText('BUY 75 @ MARKET')).toBeInTheDocument()
+  })
 });
 
 
