@@ -12,6 +12,7 @@ import (
 	"envoytrade/internal/domain"
 
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 )
 
 // Store declares persistence dependencies needed by SquareOff service (PLAN.md §1 seam rule).
@@ -19,6 +20,7 @@ type Store interface {
 	AccountRole(ctx context.Context, id uuid.UUID) (string, error)
 	GroupDetail(ctx context.Context, groupID uuid.UUID) (domain.GroupDetail, error)
 	Accounts(ctx context.Context, ids []uuid.UUID) ([]domain.Account, error)
+	InstrumentLotSize(ctx context.Context, exchange, tradingsymbol string) (int, error)
 	AppendOrderEvent(ctx context.Context, ev domain.OrderEvent) error
 	InsertFollowerOrder(ctx context.Context, o domain.FollowerOrder) (int64, error)
 	UpdateFollowerOrderPlaced(ctx context.Context, id int64, brokerOrderID string, placedQty int) error
@@ -95,6 +97,103 @@ func isAuthError(err error) bool {
 		strings.Contains(msg, "invalid token")
 }
 
+func isBrokerUnreachableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "timeout") ||
+		strings.Contains(msg, "deadline exceeded") ||
+		strings.Contains(msg, "no such host") ||
+		strings.Contains(msg, "502") ||
+		strings.Contains(msg, "503") ||
+		strings.Contains(msg, "504") ||
+		strings.Contains(msg, "network") ||
+		strings.Contains(msg, "proxy") ||
+		strings.Contains(msg, "tunnel") ||
+		strings.Contains(msg, "unreachable")
+}
+
+func wrapBrokerError(prefix string, err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, domain.ErrInvalidInput),
+		errors.Is(err, domain.ErrAccountDisabled),
+		errors.Is(err, domain.ErrUnproxiedNotAllowed),
+		errors.Is(err, domain.ErrIPRequired),
+		errors.Is(err, domain.ErrAuthExpired),
+		errors.Is(err, domain.ErrNotFound),
+		errors.Is(err, domain.ErrBrokerUnreachable):
+		return fmt.Errorf("%s: %w", prefix, err)
+	case isAuthError(err):
+		return fmt.Errorf("%s: %w (%v)", prefix, domain.ErrAuthExpired, err)
+	case isBrokerUnreachableError(err):
+		return fmt.Errorf("%s: %w (%v)", prefix, domain.ErrBrokerUnreachable, err)
+	default:
+		return fmt.Errorf("%s: %w", prefix, err)
+	}
+}
+
+func normalizeProduct(product string) string {
+	switch strings.ToUpper(strings.TrimSpace(product)) {
+	case "MIS", "INTRADAY":
+		return "INTRADAY"
+	case "NRML", "MARGIN":
+		return "MARGIN"
+	default:
+		return strings.ToUpper(strings.TrimSpace(product))
+	}
+}
+
+type positionFilter struct {
+	symbols         []string
+	exactInstrument string
+	exactProduct    string
+}
+
+func (f positionFilter) matchesSymbolAndProduct(symbol, product string) bool {
+	if f.exactInstrument != "" {
+		if !strings.EqualFold(strings.TrimSpace(symbol), f.exactInstrument) {
+			return false
+		}
+		if f.exactProduct != "" {
+			return normalizeProduct(product) == normalizeProduct(f.exactProduct)
+		}
+		return true
+	}
+	return matchSymbol(symbol, f.symbols)
+}
+
+func (f positionFilter) matchesOpenOrder(o broker.Order) bool {
+	if f.exactInstrument != "" {
+		if !strings.EqualFold(strings.TrimSpace(o.Tradingsymbol), f.exactInstrument) {
+			return false
+		}
+		if f.exactProduct != "" && strings.TrimSpace(o.Product) != "" {
+			return normalizeProduct(o.Product) == normalizeProduct(f.exactProduct)
+		}
+		return true
+	}
+	return matchSymbol(o.Tradingsymbol, f.symbols)
+}
+
+func (s *Service) getPositionsWithRetry(ctx context.Context, b broker.Broker, accountID uuid.UUID) ([]broker.Position, broker.Broker, error) {
+	positions, err := b.GetPositions(ctx)
+	if err != nil && s.syncer != nil && (errors.Is(err, domain.ErrAuthExpired) || isAuthError(err)) {
+		s.log().Info("squareoff: token expired or rejected, syncing portfolio", "account_id", accountID)
+		if syncErr := s.syncer.SyncAccountPortfolio(ctx, accountID); syncErr == nil {
+			if refreshedBroker, rErr := s.resolver.ResolveBroker(ctx, accountID); rErr == nil {
+				b = refreshedBroker
+				positions, err = b.GetPositions(ctx)
+			}
+		}
+	}
+	return positions, b, err
+}
+
 // SquareOffAccount closes open positions strictly for one designated account.
 func (s *Service) SquareOffAccount(ctx context.Context, accountID uuid.UUID, symbols []string) (domain.SquareOffResult, error) {
 	s.log().Info("squareoff: starting account square off", "account_id", accountID, "symbols", symbols)
@@ -104,6 +203,7 @@ func (s *Service) SquareOffAccount(ctx context.Context, accountID uuid.UUID, sym
 		return domain.SquareOffResult{}, fmt.Errorf("check account role: %w", err)
 	}
 
+	var acc domain.Account
 	if role == "follower" {
 		accs, err := s.store.Accounts(ctx, []uuid.UUID{accountID})
 		if err != nil {
@@ -112,19 +212,282 @@ func (s *Service) SquareOffAccount(ctx context.Context, accountID uuid.UUID, sym
 		if len(accs) == 0 {
 			return domain.SquareOffResult{}, domain.ErrNotFound
 		}
-		if !accs[0].Enabled {
-			return domain.SquareOffResult{}, fmt.Errorf("follower %s: %w", accountID, domain.ErrAccountDisabled)
+		acc = accs[0]
+	} else {
+		acc = domain.Account{ID: accountID, Role: role, Enabled: true, Active: true}
+	}
+
+	res, _, err := s.squareOffSingleAccountFiltered(ctx, acc, false, "square_off", positionFilter{symbols: symbols}, nil)
+	return res, err
+}
+
+// ExitPosition closes a single (instrument, product) position on an account.
+// For followers, copy-disabled accounts are still permitted to exit manually.
+// For masters, exiting cascades to all enabled followers in the master's group
+// using Model B: SizeOrder(|masterExitedQty|, cloneFactor, lotSize, maxQtyPerOrder),
+// capped at each follower's live same-direction position.
+func (s *Service) ExitPosition(ctx context.Context, accountID uuid.UUID, req domain.ExitPositionRequest) (domain.SquareOffResult, error) {
+	instrument := strings.TrimSpace(req.Instrument)
+	product := strings.TrimSpace(req.Product)
+	if instrument == "" || product == "" {
+		return domain.SquareOffResult{}, fmt.Errorf("%w: instrument and product are required", domain.ErrInvalidInput)
+	}
+
+	s.log().Info("squareoff: starting position exit", "account_id", accountID, "instrument", instrument, "product", product)
+
+	accs, err := s.store.Accounts(ctx, []uuid.UUID{accountID})
+	if err != nil {
+		return domain.SquareOffResult{}, fmt.Errorf("load account: %w", err)
+	}
+	if len(accs) == 0 {
+		return domain.SquareOffResult{}, domain.ErrNotFound
+	}
+	acc := accs[0]
+
+	filter := positionFilter{
+		exactInstrument: instrument,
+		exactProduct:    product,
+	}
+
+	if acc.Role != "master" {
+		res, _, err := s.squareOffSingleAccountFiltered(ctx, acc, true, "position_exit", filter, nil)
+		return res, err
+	}
+
+	// Master account: exit master and cascade proportionally to enabled followers.
+	var groupID *uuid.UUID
+	var followers []domain.GroupFollower
+	groupDetail, err := s.store.GroupDetail(ctx, accountID)
+	if err != nil {
+		if !errors.Is(err, domain.ErrNotFound) {
+			return domain.SquareOffResult{}, fmt.Errorf("load group detail: %w", err)
+		}
+	} else {
+		gID := groupDetail.GroupID
+		groupID = &gID
+		followers = groupDetail.Followers
+	}
+
+	enabledIDs := make([]uuid.UUID, 0, len(followers))
+	for _, f := range followers {
+		if f.Enabled {
+			enabledIDs = append(enabledIDs, f.AccountID)
+		} else {
+			s.log().Info("squareoff: skipping disabled follower on position exit", "follower_id", f.AccountID)
 		}
 	}
 
-	b, err := s.resolver.ResolveBroker(ctx, accountID)
+	result := domain.SquareOffResult{
+		Action:            "position_exit",
+		Status:            "completed",
+		GroupID:           groupID,
+		AccountID:         &accountID,
+		Role:              "master",
+		FollowersAffected: len(enabledIDs),
+		Orders:            make([]domain.SquareOffOrder, 0),
+		Errors:            make([]string, 0),
+	}
 
+	masterResult, masterExits, err := s.squareOffSingleAccountFiltered(ctx, acc, true, "position_exit", filter, nil)
 	if err != nil {
-		return domain.SquareOffResult{}, fmt.Errorf("resolve broker: %w", err)
+		s.log().Error("squareoff: master exit position error", "master_id", accountID, "error", err)
+		result.Errors = append(result.Errors, fmt.Sprintf("master %s: %v", accountID, err))
+		result.Status = "partial"
+	} else {
+		result.CancelledOrders += masterResult.CancelledOrders
+		result.PositionsSquaredOff += masterResult.PositionsSquaredOff
+		result.Orders = append(result.Orders, masterResult.Orders...)
+		if len(masterResult.Errors) > 0 {
+			result.Errors = append(result.Errors, masterResult.Errors...)
+			result.Status = "partial"
+		}
+	}
+
+	// Model B: only cascade to enabled followers if Master actually exited at least one position.
+	if len(masterExits) > 0 && len(enabledIDs) > 0 {
+		followerAccs, accErr := s.store.Accounts(ctx, enabledIDs)
+		accByID := make(map[uuid.UUID]domain.Account, len(followerAccs))
+		if accErr == nil {
+			for _, fa := range followerAccs {
+				accByID[fa.ID] = fa
+			}
+		}
+
+		lotSizes := make(map[string]int, len(masterExits))
+		for _, me := range masterExits {
+			k := lotKey(me.Exchange, me.Tradingsymbol)
+			if _, ok := lotSizes[k]; !ok {
+				lotSize, lErr := s.store.InstrumentLotSize(ctx, me.Exchange, me.Tradingsymbol)
+				if lErr != nil || lotSize <= 0 {
+					lotSize = 1
+				}
+				lotSizes[k] = lotSize
+			}
+		}
+
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		for _, fID := range enabledIDs {
+			fAcc, ok := accByID[fID]
+			if !ok {
+				fAcc = domain.Account{ID: fID, Role: "follower", Enabled: true}
+			}
+			cf := decimal.NewFromFloat(1.0)
+			if fAcc.CloneFactor != nil {
+				cf = *fAcc.CloneFactor
+			}
+			maxQty := 0
+			if fAcc.MaxQtyPerOrder != nil {
+				maxQty = *fAcc.MaxQtyPerOrder
+			}
+			scale := &followerExitScale{
+				masterExits: masterExits,
+				cloneFactor: cf,
+				maxQty:      maxQty,
+				lotSizes:    lotSizes,
+			}
+
+			wg.Add(1)
+			go func(target domain.Account, sc *followerExitScale) {
+				defer wg.Done()
+				defer func() {
+					if r := recover(); r != nil {
+						s.log().Error("squareoff: follower exit position panicked", "follower_id", target.ID, "panic", r)
+						mu.Lock()
+						result.Errors = append(result.Errors, fmt.Sprintf("follower %s panicked: %v", target.ID, r))
+						result.Status = "partial"
+						mu.Unlock()
+					}
+				}()
+				fRes, _, fErr := s.squareOffSingleAccountFiltered(ctx, target, true, "position_exit", filter, sc)
+				mu.Lock()
+				defer mu.Unlock()
+				if fErr != nil {
+					s.log().Error("squareoff: follower exit position error", "follower_id", target.ID, "error", fErr)
+					result.Errors = append(result.Errors, fmt.Sprintf("follower %s: %v", target.ID, fErr))
+					result.Status = "partial"
+				} else {
+					result.CancelledOrders += fRes.CancelledOrders
+					result.PositionsSquaredOff += fRes.PositionsSquaredOff
+					result.Orders = append(result.Orders, fRes.Orders...)
+					if len(fRes.Errors) > 0 {
+						result.Errors = append(result.Errors, fRes.Errors...)
+						result.Status = "partial"
+					}
+				}
+			}(fAcc, scale)
+		}
+		wg.Wait()
+	}
+
+	if len(result.Errors) > 0 {
+		result.Status = "partial"
+	} else if result.PositionsSquaredOff == 0 {
+		result.Status = "empty"
+	}
+
+	return result, nil
+}
+
+type exitedPosition struct {
+	Exchange      string
+	Tradingsymbol string
+	Product       string
+	SignedQty     int
+}
+
+type followerExitScale struct {
+	masterExits []exitedPosition
+	cloneFactor decimal.Decimal
+	maxQty      int
+	lotSizes    map[string]int
+}
+
+func lotKey(exchange, symbol string) string {
+	return strings.ToUpper(strings.TrimSpace(exchange)) + ":" + strings.ToUpper(strings.TrimSpace(symbol))
+}
+
+func (sc *followerExitScale) computeFollowerExitQty(p broker.Position) (int, int, domain.SizingReason, bool) {
+	if p.Quantity == 0 {
+		return 0, 1, domain.ReasonOK, false
+	}
+
+	var matched *exitedPosition
+	for i := range sc.masterExits {
+		me := &sc.masterExits[i]
+		if !strings.EqualFold(strings.TrimSpace(me.Tradingsymbol), strings.TrimSpace(p.Tradingsymbol)) {
+			continue
+		}
+		if normalizeProduct(me.Product) != normalizeProduct(p.Product) {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(me.Exchange), strings.TrimSpace(p.Exchange)) {
+			matched = me
+			break
+		}
+		if matched == nil {
+			matched = me
+		}
+	}
+	if matched == nil {
+		return 0, 1, domain.ReasonOK, false
+	}
+
+	// Only exit same-direction exposure to prevent flipping/doubling opposite positions.
+	if (matched.SignedQty > 0 && p.Quantity < 0) || (matched.SignedQty < 0 && p.Quantity > 0) {
+		return 0, 1, domain.ReasonOK, false
+	}
+
+	lotSize := sc.lotSizes[lotKey(p.Exchange, p.Tradingsymbol)]
+	if lotSize <= 0 {
+		lotSize = sc.lotSizes[lotKey(matched.Exchange, matched.Tradingsymbol)]
+	}
+	if lotSize <= 0 {
+		lotSize = 1
+	}
+
+	scaledQty, reason := domain.SizeOrder(abs(matched.SignedQty), sc.cloneFactor, lotSize, sc.maxQty)
+	if (reason != domain.ReasonOK && reason != domain.ReasonCapped) || scaledQty <= 0 {
+		return 0, lotSize, reason, false
+	}
+
+	qty := scaledQty
+	if liveAbs := abs(p.Quantity); liveAbs < qty {
+		qty = liveAbs
+	}
+	if qty <= 0 {
+		return 0, lotSize, reason, false
+	}
+	return qty, lotSize, reason, true
+}
+
+func (s *Service) squareOffSingleAccountFiltered(
+	ctx context.Context,
+	acc domain.Account,
+	allowDisabled bool,
+	actionName string,
+	filter positionFilter,
+	scale *followerExitScale,
+) (domain.SquareOffResult, []exitedPosition, error) {
+	accountID := acc.ID
+	role := acc.Role
+
+	if !allowDisabled && role == "follower" && !acc.Enabled {
+		return domain.SquareOffResult{}, nil, fmt.Errorf("follower %s: %w", accountID, domain.ErrAccountDisabled)
+	}
+
+	b, err := s.resolver.ResolveBroker(ctx, accountID)
+	if err != nil {
+		return domain.SquareOffResult{}, nil, wrapBrokerError("resolve broker", err)
+	}
+
+	positions, b, err := s.getPositionsWithRetry(ctx, b, accountID)
+	if err != nil {
+		return domain.SquareOffResult{}, nil, wrapBrokerError("fetch positions", err)
 	}
 
 	result := domain.SquareOffResult{
-		Action:            "square_off",
+		Action:            actionName,
 		Status:            "completed",
 		AccountID:         &accountID,
 		Role:              role,
@@ -133,11 +496,11 @@ func (s *Service) SquareOffAccount(ctx context.Context, accountID uuid.UUID, sym
 		Errors:            make([]string, 0),
 	}
 
-	// 1. Cancel open orders to prevent re-entry fills
+	// 1. Cancel open orders matching the filter to prevent re-entry fills
 	openOrders, err := b.GetOpenOrders(ctx)
 	if err == nil && len(openOrders) > 0 {
 		for _, o := range openOrders {
-			if matchSymbol(o.Tradingsymbol, symbols) {
+			if filter.matchesOpenOrder(o) {
 				if _, err := b.CancelOrder(ctx, "regular", o.OrderID); err == nil {
 					result.CancelledOrders++
 				} else {
@@ -147,31 +510,29 @@ func (s *Service) SquareOffAccount(ctx context.Context, accountID uuid.UUID, sym
 		}
 	}
 
-	// 2. Query positions and place opposite market counter-orders
-	positions, err := b.GetPositions(ctx)
-	if err != nil && s.syncer != nil && isAuthError(err) {
-		s.log().Info("squareoff: token expired or rejected, syncing portfolio", "account_id", accountID)
-		if syncErr := s.syncer.SyncAccountPortfolio(ctx, accountID); syncErr == nil {
-			if refreshedBroker, rErr := s.resolver.ResolveBroker(ctx, accountID); rErr == nil {
-				b = refreshedBroker
-				positions, err = b.GetPositions(ctx)
-			}
-		}
-	}
-	if err != nil {
-		return domain.SquareOffResult{}, fmt.Errorf("fetch positions: %w", err)
-	}
+	var exited []exitedPosition
 
+	// 2. Place opposite market counter-orders for matching live positions
 	for _, p := range positions {
-		if p.Quantity == 0 || !matchSymbol(p.Tradingsymbol, symbols) {
+		if p.Quantity == 0 || !filter.matchesSymbolAndProduct(p.Tradingsymbol, p.Product) {
 			continue
+		}
+
+		qty := abs(p.Quantity)
+		lotSize := 1
+		sizingReason := domain.ReasonOK
+		if scale != nil {
+			var ok bool
+			qty, lotSize, sizingReason, ok = scale.computeFollowerExitQty(p)
+			if !ok {
+				continue
+			}
 		}
 
 		side := "SELL"
 		if p.Quantity < 0 {
 			side = "BUY"
 		}
-		qty := abs(p.Quantity)
 		tag := domain.NewOrderTag(domain.SquareOffTagPrefix)
 
 		var followerOrderID int64
@@ -181,6 +542,8 @@ func (s *Service) SquareOffAccount(ctx context.Context, accountID uuid.UUID, sym
 				FollowerID:      accountID,
 				IdempotencyTag:  tag,
 				IntendedQty:     qty,
+				LotSize:         lotSize,
+				SizingReason:    sizingReason,
 				Origin:          "square_off",
 				Tradingsymbol:   p.Tradingsymbol,
 				Exchange:        p.Exchange,
@@ -221,6 +584,12 @@ func (s *Service) SquareOffAccount(ctx context.Context, accountID uuid.UUID, sym
 			_ = s.store.UpdateFollowerOrderPlaced(ctx, followerOrderID, orderResp.OrderID, qty)
 		}
 
+		exited = append(exited, exitedPosition{
+			Exchange:      p.Exchange,
+			Tradingsymbol: p.Tradingsymbol,
+			Product:       p.Product,
+			SignedQty:     p.Quantity,
+		})
 		result.PositionsSquaredOff++
 		result.Orders = append(result.Orders, domain.SquareOffOrder{
 			AccountID:     accountID,
@@ -235,7 +604,9 @@ func (s *Service) SquareOffAccount(ctx context.Context, accountID uuid.UUID, sym
 		})
 	}
 
-	if result.PositionsSquaredOff == 0 && len(result.Errors) == 0 {
+	if actionName == "position_exit" && result.PositionsSquaredOff == 0 && len(result.Errors) == 0 {
+		result.Status = "empty"
+	} else if result.PositionsSquaredOff == 0 && len(result.Errors) == 0 {
 		result.Status = "completed"
 	}
 
@@ -244,7 +615,7 @@ func (s *Service) SquareOffAccount(ctx context.Context, accountID uuid.UUID, sym
 		_ = s.syncer.SyncAccountPortfolio(ctx, accountID)
 	}
 
-	return result, nil
+	return result, exited, nil
 }
 
 // SquareOffGroup flattens open positions across Master and all linked Followers.

@@ -32,6 +32,7 @@ export function AccountTable(props: {
   onRebalanceGroup?: (groupId: string, followerIds?: string[]) => Promise<void>
   onRebalanceAccount?: (accountId: string) => Promise<void>
   onEditAccount?: (accountId: string) => void
+  onPositionExited?: () => void | Promise<void>
 }) {
   const [togglingId, setTogglingId] = createSignal<string | null>(null)
 
@@ -111,6 +112,7 @@ export function AccountTable(props: {
           }}
           onExitOpenOrders={() => props.onAction(props.master.masterId, 'exit_open_orders')}
           onEditAccount={props.onEditAccount}
+          onPositionExited={props.onPositionExited}
         />
         {/* Index (not For): a refetch after a button click resolves to a
             new array of new follower objects even though the account list
@@ -139,6 +141,7 @@ export function AccountTable(props: {
               }}
               onExitOpenOrders={() => props.onAction(f().accountId, 'exit_open_orders')}
               onEditAccount={props.onEditAccount}
+              onPositionExited={props.onPositionExited}
             />
           )}
         </Index>

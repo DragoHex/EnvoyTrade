@@ -151,6 +151,9 @@ var ErrIPRequired = errors.New("domain: IP address is required for follower acco
 // because the follower account is disabled.
 var ErrAccountDisabled = errors.New("domain: follower account is disabled")
 
+// ErrInvalidInput is returned when caller-supplied parameters fail domain validation.
+var ErrInvalidInput = errors.New("domain: invalid input")
+
 
 // Account is the flat, ungrouped view of a single account (master or
 // follower) the Accounts page manages — unlike GroupSummary/GroupDetail,
@@ -486,6 +489,12 @@ type AccountOrdersDetail struct {
 // SquareOffRequest carries optional symbol filters for square-off operations.
 type SquareOffRequest struct {
 	Symbols []string `json:"symbols,omitempty"`
+}
+
+// ExitPositionRequest identifies a specific open position (instrument + product) to exit.
+type ExitPositionRequest struct {
+	Instrument string `json:"instrument"`
+	Product    string `json:"product"`
 }
 
 // SquareOffOrder represents an order placed as part of a square-off operation.

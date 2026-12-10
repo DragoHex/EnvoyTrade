@@ -171,7 +171,7 @@ function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Res
   return fetch(input, options).then(async (res) => {
     if (res.status === 401 && onUnauthorizedCallback) {
       // Upstream broker token errors on trading/rebalance operations must not log the trader out
-      if (!urlStr.includes('/positions/rebalance') && !urlStr.includes('/positions/square-off') && !urlStr.includes('/actions')) {
+      if (!urlStr.includes('/positions/rebalance') && !urlStr.includes('/positions/square-off') && !urlStr.includes('/positions/exit') && !urlStr.includes('/actions')) {
         try {
           const clone = res.clone()
           const data = await clone.json().catch(() => null)
@@ -430,6 +430,22 @@ export function squareOffAccount(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body ?? {}),
+  }).then((r) => json(r))
+}
+
+export interface ExitPositionRequest {
+  instrument: string
+  product: string
+}
+
+export function exitAccountPosition(
+  accountId: string,
+  body: ExitPositionRequest
+): Promise<AccountSquareOffResult> {
+  return apiFetch(`${BASE}/accounts/${accountId}/positions/exit`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
   }).then((r) => json(r))
 }
 

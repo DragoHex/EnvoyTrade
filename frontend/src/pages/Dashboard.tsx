@@ -185,6 +185,10 @@ function GroupCardLoader(props: {
         onRebalanceGroup={onRebalanceGroup}
         onRebalanceAccount={onRebalanceAccount}
         onEditAccount={props.onEditAccount}
+        onPositionExited={() => {
+          refetch()
+          refetchDiff()
+        }}
       />
     </Show>
   )

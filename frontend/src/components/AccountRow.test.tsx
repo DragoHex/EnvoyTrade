@@ -739,6 +739,52 @@ describe('AccountRow', () => {
     await userEvent.click(statusCell)
     expect(onEditAccount).not.toHaveBeenCalled()
   })
+
+  it('allows expanding a disabled follower and exiting an open position', async () => {
+    vi.spyOn(api, 'getAccountOrders').mockResolvedValue({
+      summary: { netQty: 10, totalMtm: 100, realizedPnl: 0, accountValue: 50000, status: 'online' },
+      counts: { openPositions: 1, closedPositions: 0, holdings: 0, openOrders: 0, closedOrders: 0, rejectedOrders: 0 },
+      pagination: { tab: 'open_positions', page: 1, limit: 10, totalCount: 1, totalPages: 1 },
+      openPositions: [
+        { product: 'CNC', instrument: 'RELIANCE', qty: 10, avgPrice: '2500', ltp: '2510', mtm: '100' },
+      ],
+      closedPositions: [],
+      holdings: [],
+      openOrders: [],
+      closedOrders: [],
+      rejectedOrders: [],
+    })
+    const exitSpy = vi.spyOn(api, 'exitAccountPosition').mockResolvedValue({
+      accountId: 'f1',
+      status: 'completed',
+      orders: [],
+    })
+    const onPositionExited = vi.fn()
+    const disabledFollower: GroupFollower = { ...follower, enabled: false }
+
+    render(() => (
+      <AccountRow
+        follower={disabledFollower}
+        actionsDisabled={true}
+        onToggleCopy={() => {}}
+        onRebalance={() => Promise.resolve()}
+        onSquareOff={() => {}}
+        onExitOpenOrders={() => {}}
+        onPositionExited={onPositionExited}
+      />
+    ))
+
+    await userEvent.click(screen.getByTestId('expand-row-btn'))
+    const exitBtn = await screen.findByRole('button', { name: 'Exit Position' })
+    expect(exitBtn).not.toBeDisabled()
+
+    await userEvent.click(exitBtn)
+    const dialog = await screen.findByRole('dialog', { name: 'Confirm Exit Position' })
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Confirm Exit' }))
+
+    expect(exitSpy).toHaveBeenCalledWith('f1', { instrument: 'RELIANCE', product: 'CNC' })
+    expect(onPositionExited).toHaveBeenCalled()
+  })
 })
 
 
