@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -34,12 +35,16 @@ func (p ProxyConfig) url() (*url.URL, error) {
 	return url.Parse(u.String())
 }
 
-// TransportPool manages persistent, reusable *http.Transport instances keyed by proxy URL.
-// It ensures that TCP connections and TLS sessions through dedicated static proxies are kept
-// warm and reused across order placement, portfolio syncs, and reconciliation checks.
+// TransportPool manages persistent, reusable *http.Transport instances keyed by proxy URL
+// alongside a single pooled direct (unproxied) *http.Transport.
+// It ensures that TCP connections and TLS sessions are kept warm and reused across
+// order placement, portfolio syncs, headless login, and reconciliation checks.
 type TransportPool struct {
 	mu         sync.RWMutex
 	transports map[string]*http.Transport
+
+	directOnce sync.Once
+	direct     *http.Transport
 }
 
 // DefaultTransportPool is the shared transport pool available across broker adapters.
@@ -52,6 +57,42 @@ func NewTransportPool() *TransportPool {
 	}
 }
 
+func newPooledTransport(proxyURL *url.URL) *http.Transport {
+	tr := &http.Transport{
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: false},
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   50,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}
+	if proxyURL != nil {
+		tr.Proxy = http.ProxyURL(proxyURL)
+	}
+	return tr
+}
+
+func (p *TransportPool) getOrCreateProxyTransport(proxyURL *url.URL) *http.Transport {
+	key := proxyURL.String()
+
+	p.mu.RLock()
+	tr, ok := p.transports[key]
+	p.mu.RUnlock()
+	if ok {
+		return tr
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if tr, ok = p.transports[key]; ok {
+		return tr
+	}
+
+	tr = newPooledTransport(proxyURL)
+	p.transports[key] = tr
+	return tr
+}
+
 // GetClient returns an *http.Client configured with a persistent *http.Transport for the given proxy.
 func (p *TransportPool) GetClient(cfg ProxyConfig) (*http.Client, error) {
 	proxyURL, err := cfg.url()
@@ -59,38 +100,40 @@ func (p *TransportPool) GetClient(cfg ProxyConfig) (*http.Client, error) {
 		return nil, fmt.Errorf("bad proxy config: %w", err)
 	}
 
-	key := proxyURL.String()
-
-	p.mu.RLock()
-	tr, ok := p.transports[key]
-	p.mu.RUnlock()
-	if ok {
-		return &http.Client{
-			Transport: tr,
-			Timeout:   10 * time.Second,
-		}, nil
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if tr, ok = p.transports[key]; ok {
-		return &http.Client{
-			Transport: tr,
-			Timeout:   10 * time.Second,
-		}, nil
-	}
-
-	tr = &http.Transport{
-		Proxy:               http.ProxyURL(proxyURL),
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: false},
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     90 * time.Second,
-	}
-	p.transports[key] = tr
-
 	return &http.Client{
-		Transport: tr,
+		Transport: p.getOrCreateProxyTransport(proxyURL),
 		Timeout:   10 * time.Second,
+	}, nil
+}
+
+// GetDirectClient returns an *http.Client backed by the pool's persistent unproxied *http.Transport.
+func (p *TransportPool) GetDirectClient() *http.Client {
+	p.directOnce.Do(func() {
+		p.direct = newPooledTransport(nil)
+	})
+	return &http.Client{
+		Transport: p.direct,
+		Timeout:   15 * time.Second,
+	}
+}
+
+// GetClientByURL returns a pooled *http.Client for rawProxyURL (15s timeout).
+// An empty rawProxyURL delegates to GetDirectClient.
+func (p *TransportPool) GetClientByURL(rawProxyURL string) (*http.Client, error) {
+	raw := strings.TrimSpace(rawProxyURL)
+	if raw == "" {
+		return p.GetDirectClient(), nil
+	}
+	proxyURL, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy URL %q: %w", rawProxyURL, err)
+	}
+	if (proxyURL.Scheme != "http" && proxyURL.Scheme != "https") || proxyURL.Host == "" {
+		return nil, fmt.Errorf("invalid proxy URL %q: scheme (http/https) and host required", rawProxyURL)
+	}
+	return &http.Client{
+		Transport: p.getOrCreateProxyTransport(proxyURL),
+		Timeout:   15 * time.Second,
 	}, nil
 }
 
@@ -98,4 +141,15 @@ func (p *TransportPool) GetClient(cfg ProxyConfig) (*http.Client, error) {
 // dedicated proxy IP using DefaultTransportPool.
 func RESTClientFor(cfg ProxyConfig) (*http.Client, error) {
 	return DefaultTransportPool.GetClient(cfg)
+}
+
+// DirectClient returns a shared direct *http.Client backed by DefaultTransportPool.
+func DirectClient() *http.Client {
+	return DefaultTransportPool.GetDirectClient()
+}
+
+// ClientForProxyURL returns a shared *http.Client for rawProxyURL (or direct if empty)
+// backed by DefaultTransportPool.
+func ClientForProxyURL(rawProxyURL string) (*http.Client, error) {
+	return DefaultTransportPool.GetClientByURL(rawProxyURL)
 }

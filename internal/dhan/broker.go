@@ -54,7 +54,10 @@ func NewBroker(api API, proxied bool, resolver InstrumentLookup) *Broker {
 
 // NewLiveBroker constructs a live Dhan Broker client with optional static proxy routing.
 func NewLiveBroker(clientID, accessToken string, proxyCfg *ProxyConfig, resolver InstrumentLookup) (*Broker, error) {
-	opts := BuildClientOptions(proxyCfg)
+	opts, err := BuildClientOptions(proxyCfg)
+	if err != nil {
+		return nil, fmt.Errorf("build dhan client options: %w", err)
+	}
 	proxied := proxyCfg != nil && proxyCfg.Host != ""
 	client := godhan.NewClient(clientID, accessToken, opts...)
 	return NewBroker(client, proxied, resolver), nil

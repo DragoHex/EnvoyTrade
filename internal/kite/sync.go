@@ -9,12 +9,23 @@ import (
 	"strings"
 	"time"
 
+	"envoytrade/internal/broker"
 	"envoytrade/internal/crypto"
 	"envoytrade/internal/domain"
 
 	"github.com/google/uuid"
 	kiteconnect "github.com/zerodha/gokiteconnect/v4"
 )
+
+func syncHTTPClientFor(proxyHTTPClient *http.Client, brokerName string) *http.Client {
+	if strings.EqualFold(brokerName, "testbroker") {
+		return nil
+	}
+	if proxyHTTPClient != nil {
+		return proxyHTTPClient
+	}
+	return broker.DirectClient()
+}
 
 // PortfolioStore declares the store methods needed for portfolio and credentials sync.
 type PortfolioStore interface {
@@ -180,8 +191,8 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 					tbURL = "http://localhost:8089"
 				}
 				kc.SetBaseURI(tbURL)
-			} else if proxyHTTPClient != nil {
-				kc.SetHTTPClient(proxyHTTPClient)
+			} else if hc := syncHTTPClientFor(proxyHTTPClient, authInfo.Broker); hc != nil {
+				kc.SetHTTPClient(hc)
 			}
 			return kc, nil
 		}

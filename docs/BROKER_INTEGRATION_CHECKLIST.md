@@ -72,10 +72,10 @@ Every broker maintains unique symbol naming conventions, exchange segment identi
 - [ ] **Broker Factory & Registry**:
   - Implement `broker.FactoryFunc` accepting `broker.BrokerAccount` and register with `broker.Registry` in `cmd/server/main.go` (`brokerRegistry.Register("<broker>", factory)`).
   - Wrap instantiation with `broker.AccountPool` for Tier 2 caching and connection reuse.
-- [ ] **Strict Static Proxy Egress**:
+- [ ] **Strict Static Proxy Egress & Persistent Transport Pooling**:
   - Follower orders must egress strictly through their assigned static proxy IP (`ProxyConfig`).
   - Return `domain.ErrUnproxiedNotAllowed` if unproxied where required.
-  - Reuse persistent transports via `broker.RESTClientFor(proxyCfg)` / `broker.DefaultTransportPool` to keep TLS sessions warm.
+  - Reuse persistent `*http.Transport` connections across **all** REST clients (`NewLiveBroker`, `PortfolioSyncer`, `HeadlessLogin`, `Renewer`) for both proxied (`broker.RESTClientFor` / `broker.ClientForProxyURL`) and direct/unproxied (`broker.DirectClient`) egress via SDK `WithHTTPClient(...)`. Never allocate a fresh `*http.Transport` or pass `WithProxyURL` per poll/call without pooling, and add transport-reuse unit tests.
 - [ ] **Domain Sentinel Error Mapping**:
   - Map broker HTTP/JSON error responses to domain sentinels:
     - `domain.ErrAuthExpired`: HTTP 401, expired session, invalid JWT, DH-901/DH-906.
@@ -163,6 +163,8 @@ Every broker maintains unique symbol naming conventions, exchange segment identi
   - On auth failure: update `accounts.auth_status = "unauthenticated"`, `accounts.status = "error"`.
 - [ ] **Debouncing & Rate Limiting**:
   - Register syncer with `multiBrokerSyncer` in `cmd/server/main.go` and wrap with `kite.NewDebouncedSyncer` (500ms window) to prevent burst polling.
+- [ ] **Pooled Sync HTTP Clients**:
+  - `PortfolioSyncer` runs on a 10s poll loop; its `APIFactory` MUST inject a pooled `*http.Client` from `broker.DefaultTransportPool` (`broker.ClientForProxyURL` / `broker.DirectClient`) so TCP/TLS sockets are reused instead of leaked per poll.
 
 ---
 

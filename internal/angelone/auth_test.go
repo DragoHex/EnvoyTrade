@@ -134,7 +134,7 @@ func TestHeadlessLogin_SuccessAndClockDrift(t *testing.T) {
 			Password:   "1234",
 			TOTPSecret: secret,
 		},
-		func(apiKey, proxyURL, publicIP string, s *SessionJSON) AuthAPI { return api },
+		func(apiKey, proxyURL, publicIP string, s *SessionJSON) (AuthAPI, error) { return api, nil },
 		func() time.Time { return now },
 	)
 	if err != nil {
@@ -158,7 +158,7 @@ func TestHeadlessLogin_RejectsEmptyJWTAndMismatch(t *testing.T) {
 	_, err := headlessLoginWithFactory(
 		context.Background(),
 		HeadlessLoginCredentials{APIKey: "k", ClientCode: "A123", Password: "p", TOTPSecret: secret},
-		func(string, string, string, *SessionJSON) AuthAPI { return apiEmpty },
+		func(string, string, string, *SessionJSON) (AuthAPI, error) { return apiEmpty, nil },
 		time.Now,
 	)
 	if !errors.Is(err, domain.ErrAuthExpired) {
@@ -173,7 +173,7 @@ func TestHeadlessLogin_RejectsEmptyJWTAndMismatch(t *testing.T) {
 	_, err = headlessLoginWithFactory(
 		context.Background(),
 		HeadlessLoginCredentials{APIKey: "k", ClientCode: "A123", Password: "p", TOTPSecret: secret},
-		func(string, string, string, *SessionJSON) AuthAPI { return apiMismatch },
+		func(string, string, string, *SessionJSON) (AuthAPI, error) { return apiMismatch, nil },
 		time.Now,
 	)
 	if !errors.Is(err, domain.ErrAuthExpired) {
@@ -191,7 +191,10 @@ func TestHeadlessLogin_ProxyAndClientIPHeaders(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	client := NewSDKClient("api-key-1", "", "203.0.113.10", nil)
+	client, err := NewSDKClient("api-key-1", "", "203.0.113.10", nil)
+	if err != nil {
+		t.Fatalf("NewSDKClient error = %v", err)
+	}
 	goangelone.WithBaseURI(ts.URL)(client)
 
 	if _, err := client.GenerateSession(context.Background(), "A123", "1234", "123456"); err != nil {
@@ -228,7 +231,7 @@ func TestRenewSession_FallbackAndTransientGuard(t *testing.T) {
 				},
 				Session: &SessionJSON{JWTToken: "old", RefreshToken: "ref"},
 			},
-			func(string, string, string, *SessionJSON) AuthAPI { return api },
+			func(string, string, string, *SessionJSON) (AuthAPI, error) { return api, nil },
 			time.Now,
 		)
 		if err != nil {
@@ -258,7 +261,7 @@ func TestRenewSession_FallbackAndTransientGuard(t *testing.T) {
 				},
 				Session: &SessionJSON{JWTToken: "old", RefreshToken: "ref"},
 			},
-			func(string, string, string, *SessionJSON) AuthAPI { return api },
+			func(string, string, string, *SessionJSON) (AuthAPI, error) { return api, nil },
 			time.Now,
 		)
 		if !errors.Is(err, domain.ErrBrokerUnreachable) {
@@ -281,5 +284,11 @@ func TestTranslateError_RMSNeverContainsTimeout(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(err.Error()), "timeout") {
 		t.Errorf("terminal rejection must not contain timeout: %v", err)
+	}
+}
+
+func TestNewSDKClient_InvalidProxyReturnsError(t *testing.T) {
+	if _, err := NewSDKClient("api-key-1", "://bad-proxy", "203.0.113.10", nil); err == nil {
+		t.Fatalf("expected error for invalid proxy URL, got nil")
 	}
 }

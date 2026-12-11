@@ -101,12 +101,12 @@ func HeadlessLogin(ctx context.Context, creds HeadlessLoginCredentials) (*TradeS
 		return nil, err
 	}
 
-	var opts []gokotak.Option
-	if strings.TrimSpace(creds.ProxyURL) != "" {
-		opts = append(opts, gokotak.WithProxyURL(strings.TrimSpace(creds.ProxyURL)))
+	httpClient, err := pooledKotakHTTPClient(creds.ProxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("build kotak http client: %w", err)
 	}
 
-	client := gokotak.New(strings.TrimSpace(creds.ConsumerKey), opts...)
+	client := gokotak.New(strings.TrimSpace(creds.ConsumerKey), gokotak.WithHTTPClient(httpClient))
 
 	// Generate TOTP for current time
 	totpCode, err := kite.GenerateTOTP(creds.TOTPSecret, time.Now())

@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
+	"envoytrade/internal/broker"
 	"envoytrade/internal/domain"
 	"envoytrade/internal/kite"
 
@@ -79,13 +81,19 @@ type AuthAPI interface {
 }
 
 // AuthClientFactory builds an AuthAPI client configured with APIKey, optional proxy URL, and public IP.
-type AuthClientFactory func(apiKey, proxyURL, publicIP string, sess *SessionJSON) AuthAPI
+type AuthClientFactory func(apiKey, proxyURL, publicIP string, sess *SessionJSON) (AuthAPI, error)
 
-// NewSDKClient constructs a *goangelone.Client configured with proxy routing, static IP headers, and optional session.
-func NewSDKClient(apiKey, proxyURL, publicIP string, sess *SessionJSON) *goangelone.Client {
-	var opts []goangelone.Option
-	if p := strings.TrimSpace(proxyURL); p != "" {
-		opts = append(opts, goangelone.WithProxyURL(p))
+func pooledAngelOneHTTPClient(proxyURL string) (*http.Client, error) {
+	return broker.ClientForProxyURL(proxyURL)
+}
+
+func newSDKClientWithHTTP(apiKey, proxyURL, publicIP string, sess *SessionJSON) (*goangelone.Client, error) {
+	httpClient, err := pooledAngelOneHTTPClient(proxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("build angelone http client: %w", err)
+	}
+	opts := []goangelone.Option{
+		goangelone.WithHTTPClient(httpClient),
 	}
 	if ip := strings.TrimSpace(publicIP); ip != "" {
 		opts = append(opts, goangelone.WithClientIPs("", ip))
@@ -104,10 +112,15 @@ func NewSDKClient(apiKey, proxyURL, publicIP string, sess *SessionJSON) *goangel
 			opts = append(opts, goangelone.WithClientCode(c))
 		}
 	}
-	return goangelone.NewClient(strings.TrimSpace(apiKey), opts...)
+	return goangelone.NewClient(strings.TrimSpace(apiKey), opts...), nil
 }
 
-func defaultAuthClientFactory(apiKey, proxyURL, publicIP string, sess *SessionJSON) AuthAPI {
+// NewSDKClient constructs a *goangelone.Client configured with pooled HTTP transport routing, static IP headers, and optional session.
+func NewSDKClient(apiKey, proxyURL, publicIP string, sess *SessionJSON) (*goangelone.Client, error) {
+	return newSDKClientWithHTTP(apiKey, proxyURL, publicIP, sess)
+}
+
+func defaultAuthClientFactory(apiKey, proxyURL, publicIP string, sess *SessionJSON) (AuthAPI, error) {
 	return NewSDKClient(apiKey, proxyURL, publicIP, sess)
 }
 
@@ -158,7 +171,10 @@ func headlessLoginWithFactory(
 	if factory == nil {
 		factory = defaultAuthClientFactory
 	}
-	client := factory(apiKey, creds.ProxyURL, creds.PublicIP, nil)
+	client, err := factory(apiKey, creds.ProxyURL, creds.PublicIP, nil)
+	if err != nil {
+		return nil, err
+	}
 
 	userSess, err := client.GenerateSession(ctx, normCode, password, totpCode)
 	if err != nil {
@@ -235,7 +251,10 @@ func renewSessionWithFactory(
 	}
 
 	if creds.Session != nil && strings.TrimSpace(creds.Session.RefreshToken) != "" {
-		client := factory(apiKey, creds.ProxyURL, creds.PublicIP, creds.Session)
+		client, err := factory(apiKey, creds.ProxyURL, creds.PublicIP, creds.Session)
+		if err != nil {
+			return nil, err
+		}
 		tok, err := client.RenewAccessToken(ctx, creds.Session.RefreshToken)
 		if err == nil && tok != nil && strings.TrimSpace(tok.JWTToken) != "" {
 			refreshTok := strings.TrimSpace(tok.RefreshToken)

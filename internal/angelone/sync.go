@@ -41,7 +41,7 @@ type PortfolioSyncer struct {
 }
 
 func defaultSyncAPIFactory(apiKey string, sess *SessionJSON, proxyURL, publicIP string) (SyncAPI, error) {
-	return NewSDKClient(apiKey, proxyURL, publicIP, sess), nil
+	return newSDKClientWithHTTP(apiKey, proxyURL, publicIP, sess)
 }
 
 // SyncAccountPortfolio synchronizes positions, holdings, and RMS limits for an Angel One account.

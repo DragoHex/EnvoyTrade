@@ -3,6 +3,7 @@ package angelone
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 
@@ -240,4 +241,40 @@ func TestSync_TransparentReAuthAndUnreachablePreservation(t *testing.T) {
 			t.Errorf("expected token NOT to be wiped or modified on ErrBrokerUnreachable")
 		}
 	})
+}
+
+func TestPooledAngelOneHTTPClient_ReusesTransportAndRejectsInvalidProxy(t *testing.T) {
+	// Direct (empty proxyURL) must reuse a single *http.Transport across calls.
+	d1, err := pooledAngelOneHTTPClient("")
+	if err != nil {
+		t.Fatalf("pooledAngelOneHTTPClient(\"\") error: %v", err)
+	}
+	d2, err := pooledAngelOneHTTPClient("   ")
+	if err != nil {
+		t.Fatalf("pooledAngelOneHTTPClient(whitespace) error: %v", err)
+	}
+	if d1.Transport.(*http.Transport) != d2.Transport.(*http.Transport) {
+		t.Errorf("expected direct AngelOne clients to share transport pointer")
+	}
+
+	// Proxied calls for the same proxy URL must reuse a single *http.Transport.
+	p1, err := pooledAngelOneHTTPClient("http://user:pass@10.10.1.1:8080")
+	if err != nil {
+		t.Fatalf("pooledAngelOneHTTPClient(proxy) error: %v", err)
+	}
+	p2, err := pooledAngelOneHTTPClient("http://user:pass@10.10.1.1:8080")
+	if err != nil {
+		t.Fatalf("pooledAngelOneHTTPClient(proxy) second call error: %v", err)
+	}
+	if p1.Transport.(*http.Transport) != p2.Transport.(*http.Transport) {
+		t.Errorf("expected proxied AngelOne clients to share transport pointer")
+	}
+	if p1.Transport == d1.Transport {
+		t.Errorf("proxied and direct transports must remain distinct")
+	}
+
+	// Malformed proxy URL must fail cleanly in sync factory.
+	if _, err := defaultSyncAPIFactory("key-1", &SessionJSON{}, "://bad-proxy", ""); err == nil {
+		t.Errorf("expected error for malformed proxy URL in defaultSyncAPIFactory")
+	}
 }
