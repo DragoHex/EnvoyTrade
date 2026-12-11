@@ -21,6 +21,7 @@ type fakeSquareOffStore struct {
 	roles          map[uuid.UUID]string
 	groupDetail    map[uuid.UUID]domain.GroupDetail
 	accounts       map[uuid.UUID]domain.Account
+	accountsErr    error
 	lotSizes       map[string]int
 	insertedOrders []domain.FollowerOrder
 	insertErr      error
@@ -88,6 +89,9 @@ func (s *fakeSquareOffStore) SetGroupImbalance(ctx context.Context, groupID uuid
 }
 
 func (s *fakeSquareOffStore) Accounts(ctx context.Context, ids []uuid.UUID) ([]domain.Account, error) {
+	if s.accountsErr != nil && !(len(ids) == 1 && s.roles[ids[0]] == "master") {
+		return nil, s.accountsErr
+	}
 	var res []domain.Account
 	for _, id := range ids {
 		if a, ok := s.accounts[id]; ok {
@@ -1311,6 +1315,214 @@ func TestExitPosition_ModelB_CloneFactor_Cap_And_EdgeCases(t *testing.T) {
 			t.Errorf("expected follower untouched when master fails, got res=%+v fCalls=%d", res, len(bF.Calls))
 		}
 	})
+}
+
+func TestExitPosition_CrossBrokerSymbolMatching(t *testing.T) {
+	dec := func(v float64) *decimal.Decimal {
+		d := decimal.NewFromFloat(v)
+		return &d
+	}
+	t.Run("positive_equity_angelone_master_exits_kite_and_dhan_followers_with_open_orders", func(t *testing.T) {
+		gID, mID, fKiteID, fDhanID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+		store := &fakeSquareOffStore{
+			roles: map[uuid.UUID]string{mID: "master", fKiteID: "follower", fDhanID: "follower"},
+			groupDetail: map[uuid.UUID]domain.GroupDetail{
+				mID: {
+					GroupID:  gID,
+					MasterID: mID,
+					Followers: []domain.GroupFollower{
+						{AccountID: fKiteID, Enabled: true},
+						{AccountID: fDhanID, Enabled: true},
+					},
+				},
+			},
+			accounts: map[uuid.UUID]domain.Account{
+				mID:     {ID: mID, Role: "master", Active: true, Enabled: true},
+				fKiteID: {ID: fKiteID, Role: "follower", Enabled: true, CloneFactor: dec(1.0)},
+				fDhanID: {ID: fDhanID, Role: "follower", Enabled: true, CloneFactor: dec(0.5)},
+			},
+		}
+
+		bM := &fake.Broker{OrderID: "M1", Positions: []broker.Position{{Exchange: "NSE", Tradingsymbol: "SBIN-EQ", Product: "CNC", Quantity: 10}}}
+		bKite := &fake.Broker{
+			OrderID:    "FK1",
+			OpenOrders: []broker.Order{{OrderID: "OPEN-1", Exchange: "NSE", Tradingsymbol: "SBIN", Product: "CNC"}},
+			Positions:  []broker.Position{{Exchange: "NSE", Tradingsymbol: "SBIN", Product: "CNC", Quantity: 10}},
+		}
+		bDhan := &fake.Broker{
+			OrderID:   "FD1",
+			Positions: []broker.Position{{Exchange: "NSE_EQ", Tradingsymbol: "SBIN", Product: "CNC", Quantity: 10}},
+		}
+
+		svc := squareoff.NewService(store, &fakeResolver{brokers: map[uuid.UUID]*fake.Broker{
+			mID: bM, fKiteID: bKite, fDhanID: bDhan,
+		}}, nil, nil)
+
+		res, err := svc.ExitPosition(context.Background(), mID, domain.ExitPositionRequest{Instrument: "SBIN-EQ", Product: "CNC"})
+		if err != nil {
+			t.Fatalf("ExitPosition equity cross-broker: %v", err)
+		}
+		if res.PositionsSquaredOff != 3 {
+			t.Fatalf("PositionsSquaredOff = %d, want 3 (master + 2 followers): %+v", res.PositionsSquaredOff, res.Orders)
+		}
+		if res.CancelledOrders != 1 {
+			t.Errorf("CancelledOrders = %d, want 1 (Kite open SBIN order)", res.CancelledOrders)
+		}
+		if len(bKite.Calls) != 1 || bKite.Calls[0].Tradingsymbol != "SBIN" || bKite.Calls[0].Quantity != 10 {
+			t.Errorf("unexpected Kite exit calls: %+v", bKite.Calls)
+		}
+		if len(bDhan.Calls) != 1 || bDhan.Calls[0].Tradingsymbol != "SBIN" || bDhan.Calls[0].Quantity != 5 {
+			t.Errorf("unexpected Dhan exit calls (want 5 for 0.5x cloneFactor): %+v", bDhan.Calls)
+		}
+	})
+
+	t.Run("positive_weekly_fo_angelone_master_exits_kite_and_dhan_followers", func(t *testing.T) {
+		gID, mID, fKiteID, fDhanID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+		store := &fakeSquareOffStore{
+			roles: map[uuid.UUID]string{mID: "master", fKiteID: "follower", fDhanID: "follower"},
+			groupDetail: map[uuid.UUID]domain.GroupDetail{
+				mID: {
+					GroupID:  gID,
+					MasterID: mID,
+					Followers: []domain.GroupFollower{
+						{AccountID: fKiteID, Enabled: true},
+						{AccountID: fDhanID, Enabled: true},
+					},
+				},
+			},
+			accounts: map[uuid.UUID]domain.Account{
+				mID:     {ID: mID, Role: "master", Active: true, Enabled: true},
+				fKiteID: {ID: fKiteID, Role: "follower", Enabled: true, CloneFactor: dec(1.0)},
+				fDhanID: {ID: fDhanID, Role: "follower", Enabled: true, CloneFactor: dec(1.0)},
+			},
+			lotSizes: map[string]int{"NFO:NIFTY03NOV2621000PE": 65},
+		}
+
+		bM := &fake.Broker{OrderID: "M1", Positions: []broker.Position{{Exchange: "NFO", Tradingsymbol: "NIFTY03NOV2621000PE", Product: "NRML", Quantity: 130}}}
+		bKite := &fake.Broker{OrderID: "FK1", Positions: []broker.Position{{Exchange: "NFO", Tradingsymbol: "NIFTY26N0321000PE", Product: "NRML", Quantity: 130}}}
+		bDhan := &fake.Broker{OrderID: "FD1", Positions: []broker.Position{{Exchange: "NSE_FNO", Tradingsymbol: "NIFTY-03Nov2026-21000-PE", Product: "MARGIN", Quantity: 130}}}
+
+		svc := squareoff.NewService(store, &fakeResolver{brokers: map[uuid.UUID]*fake.Broker{
+			mID: bM, fKiteID: bKite, fDhanID: bDhan,
+		}}, nil, nil)
+
+		res, err := svc.ExitPosition(context.Background(), mID, domain.ExitPositionRequest{Instrument: "NIFTY03NOV2621000PE", Product: "NRML"})
+		if err != nil {
+			t.Fatalf("ExitPosition weekly FO cross-broker: %v", err)
+		}
+		if res.PositionsSquaredOff != 3 {
+			t.Fatalf("PositionsSquaredOff = %d, want 3: %+v", res.PositionsSquaredOff, res.Orders)
+		}
+	})
+
+	t.Run("positive_monthly_dayless_kite_matches_dated_dhan_and_mcx_aliases", func(t *testing.T) {
+		gID, mID, fDhanID := uuid.New(), uuid.New(), uuid.New()
+		store := &fakeSquareOffStore{
+			roles: map[uuid.UUID]string{mID: "master", fDhanID: "follower"},
+			groupDetail: map[uuid.UUID]domain.GroupDetail{
+				mID: {GroupID: gID, MasterID: mID, Followers: []domain.GroupFollower{{AccountID: fDhanID, Enabled: true}}},
+			},
+			accounts: map[uuid.UUID]domain.Account{
+				mID:     {ID: mID, Role: "master", Active: true, Enabled: true},
+				fDhanID: {ID: fDhanID, Role: "follower", Enabled: true, CloneFactor: dec(1.0)},
+			},
+			lotSizes: map[string]int{"MCX:CRUDEOIL26NOV5000PE": 100},
+		}
+
+		bM := &fake.Broker{OrderID: "M1", Positions: []broker.Position{{Exchange: "MCX", Tradingsymbol: "CRUDEOIL26NOV5000PE", Product: "NRML", Quantity: 100}}}
+		bDhan := &fake.Broker{OrderID: "FD1", Positions: []broker.Position{{Exchange: "MCX_COMM", Tradingsymbol: "CRUDEOIL-17Nov2026-5000-PE", Product: "MARGIN", Quantity: 100}}}
+
+		svc := squareoff.NewService(store, &fakeResolver{brokers: map[uuid.UUID]*fake.Broker{mID: bM, fDhanID: bDhan}}, nil, nil)
+		res, err := svc.ExitPosition(context.Background(), mID, domain.ExitPositionRequest{Instrument: "CRUDEOIL26NOV5000PE", Product: "NRML"})
+		if err != nil || res.PositionsSquaredOff != 2 {
+			t.Fatalf("expected 2 positions closed for MCX monthly dayless<->dated, err=%v res=%+v", err, res)
+		}
+	})
+
+	t.Run("negative_different_weekly_expiry_same_month_and_bse_exchange_and_product_not_exited", func(t *testing.T) {
+		gID, mID, fID := uuid.New(), uuid.New(), uuid.New()
+		store := &fakeSquareOffStore{
+			roles: map[uuid.UUID]string{mID: "master", fID: "follower"},
+			groupDetail: map[uuid.UUID]domain.GroupDetail{
+				mID: {GroupID: gID, MasterID: mID, Followers: []domain.GroupFollower{{AccountID: fID, Enabled: true}}},
+			},
+			accounts: map[uuid.UUID]domain.Account{
+				mID: {ID: mID, Role: "master", Active: true, Enabled: true},
+				fID: {ID: fID, Role: "follower", Enabled: true, CloneFactor: dec(1.0)},
+			},
+			lotSizes: map[string]int{"NFO:NIFTY03NOV2621000PE": 65},
+		}
+
+		bM := &fake.Broker{OrderID: "M1", Positions: []broker.Position{
+			{Exchange: "NFO", Tradingsymbol: "NIFTY03NOV2621000PE", Product: "NRML", Quantity: 65},
+		}}
+		bF := &fake.Broker{OrderID: "F1", Positions: []broker.Position{
+			{Exchange: "NFO", Tradingsymbol: "NIFTY26N1021000PE", Product: "NRML", Quantity: 65},   // different week in Nov!
+			{Exchange: "NFO", Tradingsymbol: "NIFTY26N0321000PE", Product: "MIS", Quantity: 65},    // different product!
+			{Exchange: "NFO", Tradingsymbol: "NIFTY26N0321000PE", Product: "NRML", Quantity: -65},  // opposite direction!
+			{Exchange: "NFO", Tradingsymbol: "NIFTY26N0321000PE", Product: "NRML", Quantity: 65},   // ONLY this matches!
+		}}
+		svc := squareoff.NewService(store, &fakeResolver{brokers: map[uuid.UUID]*fake.Broker{mID: bM, fID: bF}}, nil, nil)
+
+		res, err := svc.ExitPosition(context.Background(), mID, domain.ExitPositionRequest{Instrument: "NIFTY03NOV2621000PE", Product: "NRML"})
+		if err != nil {
+			t.Fatalf("ExitPosition: %v", err)
+		}
+		if res.PositionsSquaredOff != 2 || len(bF.Calls) != 1 || bF.Calls[0].Product != "NRML" || bF.Calls[0].TransactionType != "SELL" {
+			t.Errorf("expected only matching same-week NRML long closed, got squared=%d calls=%+v", res.PositionsSquaredOff, bF.Calls)
+		}
+	})
+
+	t.Run("negative_nse_equity_master_does_not_exit_bse_equity_follower", func(t *testing.T) {
+		gID, mID, fID := uuid.New(), uuid.New(), uuid.New()
+		store := &fakeSquareOffStore{
+			roles: map[uuid.UUID]string{mID: "master", fID: "follower"},
+			groupDetail: map[uuid.UUID]domain.GroupDetail{
+				mID: {GroupID: gID, MasterID: mID, Followers: []domain.GroupFollower{{AccountID: fID, Enabled: true}}},
+			},
+			accounts: map[uuid.UUID]domain.Account{
+				mID: {ID: mID, Role: "master", Active: true, Enabled: true},
+				fID: {ID: fID, Role: "follower", Enabled: true, CloneFactor: dec(1.0)},
+			},
+		}
+
+		bM := &fake.Broker{OrderID: "M1", Positions: []broker.Position{{Exchange: "NSE", Tradingsymbol: "SBIN-EQ", Product: "CNC", Quantity: 5}}}
+		bF := &fake.Broker{OrderID: "F1", Positions: []broker.Position{{Exchange: "BSE", Tradingsymbol: "SBIN", Product: "CNC", Quantity: 5}}}
+		svc := squareoff.NewService(store, &fakeResolver{brokers: map[uuid.UUID]*fake.Broker{mID: bM, fID: bF}}, nil, nil)
+
+		res, err := svc.ExitPosition(context.Background(), mID, domain.ExitPositionRequest{Instrument: "SBIN-EQ", Product: "CNC"})
+		if err != nil {
+			t.Fatalf("ExitPosition: %v", err)
+		}
+		if res.PositionsSquaredOff != 1 || len(bF.Calls) != 0 {
+			t.Errorf("expected BSE SBIN untouched when NSE SBIN-EQ exited, got squared=%d calls=%+v", res.PositionsSquaredOff, bF.Calls)
+		}
+	})
+}
+
+func TestExitPosition_FollowerAccountsError_AbortsBeforeTrading(t *testing.T) {
+	gID, mID, fID := uuid.New(), uuid.New(), uuid.New()
+	store := &fakeSquareOffStore{
+		roles: map[uuid.UUID]string{mID: "master", fID: "follower"},
+		groupDetail: map[uuid.UUID]domain.GroupDetail{
+			mID: {GroupID: gID, MasterID: mID, Followers: []domain.GroupFollower{{AccountID: fID, Enabled: true}}},
+		},
+		accounts: map[uuid.UUID]domain.Account{
+			mID: {ID: mID, Role: "master", Active: true, Enabled: true},
+		},
+		accountsErr: errors.New("db connection lost"),
+	}
+	bM := &fake.Broker{OrderID: "M1", Positions: []broker.Position{{Exchange: "NSE", Tradingsymbol: "RELIANCE", Product: "CNC", Quantity: 10}}}
+	bF := &fake.Broker{OrderID: "F1", Positions: []broker.Position{{Exchange: "NSE", Tradingsymbol: "RELIANCE", Product: "CNC", Quantity: 10}}}
+	svc := squareoff.NewService(store, &fakeResolver{brokers: map[uuid.UUID]*fake.Broker{mID: bM, fID: bF}}, nil, nil)
+
+	_, err := svc.ExitPosition(context.Background(), mID, domain.ExitPositionRequest{Instrument: "RELIANCE", Product: "CNC"})
+	if err == nil || !strings.Contains(err.Error(), "load follower accounts") {
+		t.Fatalf("expected load follower accounts error, got %v", err)
+	}
+	if len(bM.Calls) != 0 || len(bF.Calls) != 0 {
+		t.Errorf("expected zero broker calls when follower accounts load fails, got master=%d follower=%d", len(bM.Calls), len(bF.Calls))
+	}
 }
 
 
