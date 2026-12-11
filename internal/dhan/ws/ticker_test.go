@@ -15,6 +15,7 @@ import (
 	"envoytrade/internal/dhan"
 	dhanws "envoytrade/internal/dhan/ws"
 	"envoytrade/internal/domain"
+	"envoytrade/internal/instrument"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -849,4 +850,208 @@ func TestMasterTicker_ConcurrentStartStopRace(t *testing.T) {
 		cancel()
 	}()
 	wg.Wait()
+}
+
+type coldCacheDBStore struct {
+	dbCalls atomic.Int32
+}
+
+func (s *coldCacheDBStore) ActiveFOInstrumentsForCache(context.Context) ([]domain.Instrument, error) {
+	return nil, nil
+}
+
+func (s *coldCacheDBStore) InstrumentLotSize(context.Context, string, string) (int, error) {
+	return 0, domain.ErrNotFound
+}
+
+func (s *coldCacheDBStore) InstrumentSecurityID(context.Context, string, string) (string, string, int, error) {
+	return "", "", 0, domain.ErrNotFound
+}
+
+func (s *coldCacheDBStore) InstrumentSymbolBySecurityIDByBroker(_ context.Context, broker, seg, secID string) (string, string, int, decimal.Decimal, error) {
+	s.dbCalls.Add(1)
+	if broker == "dhan" && seg == "NSE_FNO" && secID == "147951" {
+		return "NFO", "TMPV-Dec2026-270-CE", 1600, decimal.RequireFromString("0.05"), nil
+	}
+	if secID == "888888" {
+		return "", "", 0, decimal.Zero, context.DeadlineExceeded
+	}
+	return "", "", 0, decimal.Zero, domain.ErrNotFound
+}
+
+func TestMasterTicker_ColdCacheDBFallbackAndTruncatedSymbolFallback(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	store := &coldCacheDBStore{}
+	cache := instrument.NewCache(100, store, nil)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		// 1. Entry trade: cold cache, securityId 147951 -> DB fallback must resolve full symbol
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{
+			"Type": "order_alert",
+			"Data": {
+				"orderNo": "212261211425607",
+				"status": "Traded",
+				"exchange": "NSE",
+				"segment": "D",
+				"securityId": "147951",
+				"symbol": "TMPV-Dec2026-27",
+				"txnType": "B",
+				"product": "M",
+				"orderType": "LMT",
+				"tradedQty": 1600,
+				"avgTradedPrice": 6.2
+			}
+		}`))
+
+		// 2. Exit trade: same securityId 147951 -> must hit updated cache (0 extra DB calls)
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{
+			"Type": "order_alert",
+			"Data": {
+				"orderNo": "332261211432607",
+				"status": "Traded",
+				"exchange": "NSE",
+				"segment": "D",
+				"securityId": "147951",
+				"symbol": "TMPV-Dec2026-27",
+				"txnType": "S",
+				"product": "M",
+				"orderType": "LMT",
+				"tradedQty": 1600,
+				"avgTradedPrice": 6.35
+			}
+		}`))
+
+		// 3. Cache+DB miss with Equity <=15 char lowercase "symbol" -> falls back to "SBIN"
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{
+			"Type": "order_alert",
+			"Data": {
+				"orderNo": "400000000000001",
+				"status": "Traded",
+				"exchange": "NSE",
+				"segment": "E",
+				"securityId": "999999",
+				"symbol": "SBIN",
+				"txnType": "B",
+				"product": "C",
+				"orderType": "MKT",
+				"tradedQty": 10,
+				"avgTradedPrice": 750.0
+			}
+		}`))
+
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	pub := newFakePublisher[domain.MasterFill]()
+	ticker := dhanws.NewMasterTicker("1000288445", "tok", uuid.New(), pub, cache, nil, dhanws.WithFeedURL(wsURL))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ticker.Start(ctx)
+	items := pub.waitCount(t, 3, 2*time.Second)
+	_ = ticker.Stop()
+
+	if items[0].Exchange != "NFO" || items[0].Tradingsymbol != "TMPV-Dec2026-270-CE" {
+		t.Errorf("fill[0] = %s:%s, want NFO:TMPV-Dec2026-270-CE", items[0].Exchange, items[0].Tradingsymbol)
+	}
+	if items[1].Exchange != "NFO" || items[1].Tradingsymbol != "TMPV-Dec2026-270-CE" {
+		t.Errorf("fill[1] = %s:%s, want NFO:TMPV-Dec2026-270-CE", items[1].Exchange, items[1].Tradingsymbol)
+	}
+	if items[2].Exchange != "NSE" || items[2].Tradingsymbol != "SBIN" {
+		t.Errorf("fill[2] = %s:%s, want NSE:SBIN", items[2].Exchange, items[2].Tradingsymbol)
+	}
+	// Expect 1 DB call for 147951 (cached on 2nd) + 1 DB call for unknown 999999 = 2 total
+	if got := store.dbCalls.Load(); got != 2 {
+		t.Errorf("dbCalls = %d, want 2", got)
+	}
+}
+
+func TestMasterTicker_DBTimeoutAndTruncatedFOFallback(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	store := &coldCacheDBStore{}
+	cache := instrument.NewCache(100, store, nil)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		// 1. DB timeout (context.DeadlineExceeded) with truncated F&O "symbol" -> surfaces NFO:TMPV-Dec2026-27 without crashing
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{
+			"Type": "order_alert",
+			"Data": {
+				"orderNo": "500000000000001",
+				"status": "Traded",
+				"exchange": "NSE",
+				"segment": "D",
+				"securityId": "888888",
+				"symbol": "TMPV-Dec2026-27",
+				"txnType": "B",
+				"product": "M",
+				"orderType": "LMT",
+				"tradedQty": 1600,
+				"avgTradedPrice": 6.2
+			}
+		}`))
+
+		// 2. Cache+DB miss with empty symbol/tradingSymbol -> surfaces empty symbol without panic/hang
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{
+			"Type": "order_alert",
+			"Data": {
+				"orderNo": "500000000000002",
+				"status": "Traded",
+				"exchange": "NSE",
+				"segment": "D",
+				"securityId": "777777",
+				"txnType": "S",
+				"product": "M",
+				"orderType": "MKT",
+				"tradedQty": 1600,
+				"avgTradedPrice": 6.3
+			}
+		}`))
+
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	pub := newFakePublisher[domain.MasterFill]()
+	ticker := dhanws.NewMasterTicker("1000288445", "tok", uuid.New(), pub, cache, nil, dhanws.WithFeedURL(wsURL))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ticker.Start(ctx)
+	items := pub.waitCount(t, 2, 2*time.Second)
+	_ = ticker.Stop()
+
+	if items[0].Exchange != "NFO" || items[0].Tradingsymbol != "TMPV-Dec2026-27" {
+		t.Errorf("fill[0] = %s:%s, want NFO:TMPV-Dec2026-27", items[0].Exchange, items[0].Tradingsymbol)
+	}
+	if items[1].Exchange != "NFO" || items[1].Tradingsymbol != "" {
+		t.Errorf("fill[1] = %s:%s, want NFO:''", items[1].Exchange, items[1].Tradingsymbol)
+	}
+	if got := store.dbCalls.Load(); got != 2 {
+		t.Errorf("dbCalls = %d, want 2", got)
+	}
 }
