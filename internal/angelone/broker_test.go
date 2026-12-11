@@ -211,3 +211,77 @@ func TestBroker_GetPositions_CFAndDay(t *testing.T) {
 		t.Errorf("unexpected position: %+v", pos)
 	}
 }
+
+func TestBroker_CancelOrder_VarietyNormalization(t *testing.T) {
+	cases := []struct {
+		name        string
+		inVariety   string
+		wantVariety string
+		resp        *models.OrderResponse
+	}{
+		{name: "kite regular maps to NORMAL", inVariety: "regular", wantVariety: "NORMAL", resp: &models.OrderResponse{OrderID: "ORD-1"}},
+		{name: "whitespace regular maps to NORMAL", inVariety: "  REGULAR ", wantVariety: "NORMAL", resp: &models.OrderResponse{OrderID: "ORD-2"}},
+		{name: "empty defaults to NORMAL", inVariety: "", wantVariety: "NORMAL", resp: &models.OrderResponse{OrderID: "ORD-3"}},
+		{name: "unknown variety falls back to NORMAL", inVariety: "iceberg", wantVariety: "NORMAL", resp: &models.OrderResponse{OrderID: "ORD-4"}},
+		{name: "lowercase amo preserved as AMO", inVariety: "amo", wantVariety: "AMO", resp: &models.OrderResponse{OrderID: "ORD-5"}},
+		{name: "ROBO preserved", inVariety: "ROBO", wantVariety: "ROBO", resp: &models.OrderResponse{OrderID: "ORD-6"}},
+		{name: "STOPLOSS preserved", inVariety: "stoploss", wantVariety: "STOPLOSS", resp: &models.OrderResponse{OrderID: "ORD-7"}},
+		{name: "nil response falls back to input orderID", inVariety: "regular", wantVariety: "NORMAL", resp: nil},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotVariety, gotOrderID string
+			b := NewBroker(&fakeBrokerAPI{
+				cancelFn: func(_ context.Context, variety, orderID string) (*models.OrderResponse, error) {
+					gotVariety = variety
+					gotOrderID = orderID
+					return tc.resp, nil
+				},
+			}, true, nil)
+
+			res, err := b.CancelOrder(context.Background(), tc.inVariety, "ORD-INPUT")
+			if err != nil {
+				t.Fatalf("CancelOrder error = %v", err)
+			}
+			if gotVariety != tc.wantVariety {
+				t.Errorf("CancelOrder passed variety = %q, want %q", gotVariety, tc.wantVariety)
+			}
+			if gotOrderID != "ORD-INPUT" {
+				t.Errorf("CancelOrder passed orderID = %q, want ORD-INPUT", gotOrderID)
+			}
+			wantID := "ORD-INPUT"
+			if tc.resp != nil && tc.resp.OrderID != "" {
+				wantID = tc.resp.OrderID
+			}
+			if res.OrderID != wantID {
+				t.Errorf("OrderResponse.OrderID = %q, want %q", res.OrderID, wantID)
+			}
+		})
+	}
+}
+
+func TestBroker_CancelOrder_UnproxiedAndTranslatedError(t *testing.T) {
+	called := false
+	unproxied := NewBroker(&fakeBrokerAPI{
+		cancelFn: func(_ context.Context, _, _ string) (*models.OrderResponse, error) {
+			called = true
+			return nil, nil
+		},
+	}, false, nil)
+	if _, err := unproxied.CancelOrder(context.Background(), "regular", "ORD-1"); !errors.Is(err, domain.ErrUnproxiedNotAllowed) {
+		t.Fatalf("expected ErrUnproxiedNotAllowed, got %v", err)
+	}
+	if called {
+		t.Fatal("expected 0 API calls when unproxied")
+	}
+
+	proxied := NewBroker(&fakeBrokerAPI{
+		cancelFn: func(_ context.Context, _, _ string) (*models.OrderResponse, error) {
+			return nil, &goangelone.APIError{ErrorCode: "AG8001", Message: "Invalid Token"}
+		},
+	}, true, nil)
+	if _, err := proxied.CancelOrder(context.Background(), "regular", "ORD-1"); !errors.Is(err, domain.ErrAuthExpired) {
+		t.Fatalf("expected ErrAuthExpired, got %v", err)
+	}
+}

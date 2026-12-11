@@ -418,8 +418,8 @@ func run(logger *slog.Logger) error {
 	}
 	logger.Info("database migrations applied")
 
-	// Pre-allocated 10,000 capacity unified instrument cache
-	instrumentCache := instrument.NewCache(10000, store, logger.With("component", "instrument_cache"))
+	// Pre-allocated 20,000 capacity unified instrument cache
+	instrumentCache := instrument.NewCache(20000, store, logger.With("component", "instrument_cache"))
 	if err := instrumentCache.AutoLoadActiveFO(ctx); err != nil {
 		logger.Warn("auto-load active fo instruments failed on boot", "error", err)
 	}
@@ -723,18 +723,14 @@ func run(logger *slog.Logger) error {
 		logger.Error("sync active masters tickers failed", "error", err)
 	}
 
+	onTokenRefreshed := asyncTokenRefreshCallback(ctx, evicter, store, tickerManager, followerRegistrar, logger)
+
 	// Auto-restart master ticker or refresh follower worker on headless token refresh
-	rawKiteSyncer.OnTokenRefreshed = func(_ context.Context, accountID uuid.UUID) error {
-		dispatchTokenRefreshedAsync(ctx, accountID, evicter, store, tickerManager, followerRegistrar, logger)
-		return nil
-	}
+	rawKiteSyncer.OnTokenRefreshed = onTokenRefreshed
 
 	// Scheduled Dhan token renewal (12:15 AM & 06:00 AM IST)
 	dhanRenewer := dhan.NewRenewer(store, logger.With("component", "dhan_renewer"))
-	dhanRenewer.OnTokenRefreshed = func(_ context.Context, accountID uuid.UUID) error {
-		dispatchTokenRefreshedAsync(ctx, accountID, evicter, store, tickerManager, followerRegistrar, logger)
-		return nil
-	}
+	dhanRenewer.OnTokenRefreshed = onTokenRefreshed
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -748,25 +744,13 @@ func run(logger *slog.Logger) error {
 	}()
 
 	// Scheduled Kotak Neo token renewal (06:30 AM IST)
-	kotakRenewer.OnTokenRefreshed = func(_ context.Context, accountID uuid.UUID) error {
-		dispatchTokenRefreshedAsync(ctx, accountID, evicter, store, tickerManager, followerRegistrar, logger)
-		return nil
-	}
-	rawKotakSyncer.OnTokenRefreshed = func(_ context.Context, accountID uuid.UUID) error {
-		dispatchTokenRefreshedAsync(ctx, accountID, evicter, store, tickerManager, followerRegistrar, logger)
-		return nil
-	}
+	kotakRenewer.OnTokenRefreshed = onTokenRefreshed
+	rawKotakSyncer.OnTokenRefreshed = onTokenRefreshed
 	kotakRenewer.Start(ctx)
 
 	// Scheduled Angel One token renewal (06:00 AM IST)
-	angeloneRenewer.OnTokenRefreshed = func(refreshCtx context.Context, accountID uuid.UUID) error {
-		evicter.Evict(accountID)
-		return handleTokenRefreshed(refreshCtx, accountID, store, tickerManager, followerRegistrar, logger)
-	}
-	rawAngelOneSyncer.OnTokenRefreshed = func(refreshCtx context.Context, accountID uuid.UUID) error {
-		evicter.Evict(accountID)
-		return handleTokenRefreshed(refreshCtx, accountID, store, tickerManager, followerRegistrar, logger)
-	}
+	angeloneRenewer.OnTokenRefreshed = onTokenRefreshed
+	rawAngelOneSyncer.OnTokenRefreshed = onTokenRefreshed
 	angeloneRenewer.Start(ctx)
 
 	// Periodic session expiration cleaner
@@ -1156,6 +1140,20 @@ func registerFollowerWithTimeout(ctx context.Context, registrar followerRegistra
 
 type accountEvicter interface {
 	Evict(accountID uuid.UUID)
+}
+
+func asyncTokenRefreshCallback(
+	rootCtx context.Context,
+	evicter accountEvicter,
+	store accountRoleStore,
+	tickerMgr masterTickerRestarter,
+	registrar followerRegistrar,
+	logger *slog.Logger,
+) func(context.Context, uuid.UUID) error {
+	return func(_ context.Context, accountID uuid.UUID) error {
+		dispatchTokenRefreshedAsync(rootCtx, accountID, evicter, store, tickerMgr, registrar, logger)
+		return nil
+	}
 }
 
 // dispatchTokenRefreshedAsync evicts any cached broker synchronously and runs

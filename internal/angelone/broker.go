@@ -46,17 +46,25 @@ func NewBroker(api API, proxied bool, resolver InstrumentLookup) *Broker {
 	}
 }
 
-// NewLiveBroker constructs a live Angel One Broker configured with static forward proxy egress.
+// NewLiveBroker constructs a live Angel One Broker configured with pooled static proxy or direct egress.
 func NewLiveBroker(apiKey string, sess *SessionJSON, proxyCfg *goangelone.ProxyConfig, publicIP string, resolver InstrumentLookup) (*Broker, error) {
 	var opts []goangelone.Option
 	proxied := false
 	if proxyCfg != nil && strings.TrimSpace(proxyCfg.Host) != "" {
-		httpClient, err := goangelone.RESTClientFor(*proxyCfg)
+		httpClient, err := broker.RESTClientFor(broker.ProxyConfig{
+			Scheme:       proxyCfg.Scheme,
+			Host:         proxyCfg.Host,
+			Port:         proxyCfg.Port,
+			ClientID:     proxyCfg.ClientID,
+			ClientSecret: proxyCfg.ClientSecret,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("build angelone proxy client: %w", err)
 		}
 		opts = append(opts, goangelone.WithHTTPClient(httpClient))
 		proxied = true
+	} else {
+		opts = append(opts, goangelone.WithHTTPClient(broker.DirectClient()))
 	}
 	if ip := strings.TrimSpace(publicIP); ip != "" {
 		opts = append(opts, goangelone.WithClientIPs("", ip))
@@ -224,9 +232,7 @@ func (b *Broker) CancelOrder(ctx context.Context, variety, orderID string) (brok
 	if !b.proxied {
 		return broker.OrderResponse{}, fmt.Errorf("angelone cancel order: %w", domain.ErrUnproxiedNotAllowed)
 	}
-	if strings.TrimSpace(variety) == "" {
-		variety = "NORMAL"
-	}
+	variety = mapVarietyToAngel(variety, "")
 
 	resp, err := b.api.CancelOrder(ctx, variety, orderID)
 	if err != nil {
@@ -240,8 +246,9 @@ func (b *Broker) CancelOrder(ctx context.Context, variety, orderID string) (brok
 	return broker.OrderResponse{OrderID: id}, nil
 }
 
-func parseOrderTimestamp(o models.Order) time.Time {
-	for _, candidate := range []string{o.ExchOrderUpdate, o.UpdateTime, o.FillTime} {
+// ParseOrderTimestamp returns the first non-zero IST timestamp from broker order timestamp candidates.
+func ParseOrderTimestamp(candidates ...string) time.Time {
+	for _, candidate := range candidates {
 		s := strings.TrimSpace(candidate)
 		if s == "" {
 			continue
@@ -255,6 +262,10 @@ func parseOrderTimestamp(o models.Order) time.Time {
 		}
 	}
 	return time.Time{}
+}
+
+func parseOrderTimestamp(o models.Order) time.Time {
+	return ParseOrderTimestamp(o.ExchOrderUpdate, o.UpdateTime, o.FillTime)
 }
 
 func toBrokerOrder(o models.Order) broker.Order {
