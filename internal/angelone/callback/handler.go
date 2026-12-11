@@ -22,17 +22,11 @@ type AccountLookup interface {
 	AccountByBrokerUserID(ctx context.Context, brokerUserID string) (id uuid.UUID, role string, apiSecret string, err error)
 }
 
-// SymbolResolver maps Angel One's (exchange, symbolToken) to canonical (exchange, tradingsymbol).
-type SymbolResolver interface {
-	ResolveToSymbol(exchangeSegment, securityID string) (exchange string, tradingsymbol string, err error)
-}
-
 // Handler is an http.Handler for Angel One SmartAPI postback webhooks.
 type Handler struct {
 	Accounts        AccountLookup
 	MasterFills     queue.Publisher[domain.MasterFill]
 	FollowerUpdates queue.Publisher[domain.OrderUpdate]
-	Resolver        SymbolResolver
 	Logger          *slog.Logger
 }
 
@@ -64,16 +58,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	exchange := angelone.NormalizeExchange(p.Exchange)
 	symbol := strings.TrimSpace(p.TradingSymbol)
-	if h.Resolver != nil && strings.TrimSpace(p.SymbolToken) != "" {
-		seg := strings.TrimSpace(p.Exchange)
-		if seg == "" {
-			seg = exchange
-		}
-		if ex, sym, err := h.Resolver.ResolveToSymbol(seg, p.SymbolToken); err == nil {
-			exchange = ex
-			symbol = sym
-		}
-	}
 
 	raw, _ := json.Marshal(p)
 

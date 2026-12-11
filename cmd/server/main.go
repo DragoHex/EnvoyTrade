@@ -670,7 +670,6 @@ func run(logger *slog.Logger) error {
 		Accounts:        store,
 		MasterFills:     masterFillQueue,
 		FollowerUpdates: orderUpdateQueue,
-		Resolver:        instrumentCache,
 		Logger:          logger.With("component", "angelone_postback"),
 	}
 	postbackRouter.Register("angelone", angelonePostback)
@@ -704,9 +703,9 @@ func run(logger *slog.Logger) error {
 	tickerManager := ticker.NewManager(store, poller, logger.With("component", "ticker_manager"))
 	kiteTickerFactory := kite.NewTickerFactory(masterFillQueue, logger.With("component", "kite_ticker"))
 	dhanTickerFactory := dhanws.NewTickerFactory(masterFillQueue, instrumentCache, logger.With("component", "dhan_ticker"))
-	kotakTickerFactory := kotakws.NewMasterTickerFactory(masterFillQueue, instrumentCache, logger.With("component", "kotak_ticker"))
+	kotakTickerFactory := kotakws.NewMasterTickerFactory(masterFillQueue, logger.With("component", "kotak_ticker"))
 	kotakTickerFactory.SetProxyResolver(store)
-	angeloneTickerFactory := angelonews.NewMasterTickerFactory(masterFillQueue, instrumentCache, logger.With("component", "angelone_ticker"))
+	angeloneTickerFactory := angelonews.NewMasterTickerFactory(masterFillQueue, logger.With("component", "angelone_ticker"))
 	angeloneTickerFactory.SetProxyResolver(store)
 	testbrokerTickerFactory := testbroker.NewTickerFactory(masterFillQueue, logger.With("component", "testbroker_ticker"))
 	tickerManager.RegisterFactory("kite", kiteTickerFactory)

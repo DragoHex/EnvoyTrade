@@ -20,11 +20,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// SymbolResolver maps Angel One's (exchange, symbolToken) to canonical (exchange, tradingsymbol).
-type SymbolResolver interface {
-	ResolveToSymbol(exchangeSegment, securityID string) (exchange string, tradingsymbol string, err error)
-}
-
 // ProxyResolver looks up forward proxy configuration for an IP address.
 type ProxyResolver interface {
 	ProxyIPByAddress(ctx context.Context, ip string) (domain.ProxyIP, error)
@@ -57,7 +52,6 @@ type MasterTicker struct {
 	wsURI      string
 	proxyURL   string
 	queue      queue.Publisher[domain.MasterFill]
-	resolver   SymbolResolver
 	catchUp    func(context.Context) error
 	logger     *slog.Logger
 
@@ -75,7 +69,6 @@ func NewMasterTicker(
 	jwtToken string,
 	feedToken string,
 	queue queue.Publisher[domain.MasterFill],
-	resolver SymbolResolver,
 	logger *slog.Logger,
 	opts ...MasterTickerOption,
 ) *MasterTicker {
@@ -86,7 +79,6 @@ func NewMasterTicker(
 		jwtToken:   jwtToken,
 		feedToken:  feedToken,
 		queue:      queue,
-		resolver:   resolver,
 		logger:     logger,
 	}
 	for _, opt := range opts {
@@ -224,17 +216,6 @@ func (t *MasterTicker) handleOrderUpdate(update orderstream.OrderUpdate) {
 	exchange := angelone.NormalizeExchange(update.Exchange)
 	tradingsymbol := strings.TrimSpace(update.TradingSymbol)
 
-	if t.resolver != nil && strings.TrimSpace(update.SymbolToken) != "" {
-		seg := strings.TrimSpace(update.Exchange)
-		if seg == "" {
-			seg = exchange
-		}
-		if ex, sym, err := t.resolver.ResolveToSymbol(seg, update.SymbolToken); err == nil {
-			exchange = ex
-			tradingsymbol = sym
-		}
-	}
-
 	ts := angelone.ParseOrderTimestamp(update.ExchOrderUpdate, update.UpdateTime, update.FillTime)
 	if ts.IsZero() {
 		ts = domain.NowIST()
@@ -285,7 +266,6 @@ func (t *MasterTicker) handleOrderUpdate(update orderstream.OrderUpdate) {
 // TickerFactory implements ticker.Factory for Angel One master accounts.
 type TickerFactory struct {
 	queue         queue.Publisher[domain.MasterFill]
-	resolver      SymbolResolver
 	proxyResolver ProxyResolver
 	logger        *slog.Logger
 }
@@ -293,13 +273,11 @@ type TickerFactory struct {
 // NewMasterTickerFactory creates a ticker.Factory for Angel One master accounts.
 func NewMasterTickerFactory(
 	queue queue.Publisher[domain.MasterFill],
-	resolver SymbolResolver,
 	logger *slog.Logger,
 ) *TickerFactory {
 	return &TickerFactory{
-		queue:    queue,
-		resolver: resolver,
-		logger:   logger,
+		queue:  queue,
+		logger: logger,
 	}
 }
 
@@ -350,7 +328,6 @@ func (f *TickerFactory) CreateTicker(
 		sess.JWTToken,
 		sess.FeedToken,
 		f.queue,
-		f.resolver,
 		f.logger,
 		opts...,
 	)

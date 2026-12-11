@@ -38,15 +38,6 @@ func (f *fakePublisher) Publish(ctx context.Context, fill domain.MasterFill) err
 	return nil
 }
 
-type fakeSymbolResolver struct{}
-
-func (fakeSymbolResolver) ResolveToSymbol(exSeg, secID string) (string, string, error) {
-	if strings.EqualFold(exSeg, "NFO") && secID == "53376" {
-		return "NFO", "NIFTY03NOV2621000PE", nil
-	}
-	return "", "", domain.ErrNotFound
-}
-
 func TestMasterTicker_TerminalFillAndNonTerminalFilter(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
@@ -72,7 +63,7 @@ func TestMasterTicker_TerminalFillAndNonTerminalFilter(t *testing.T) {
 			"status": "AB05",
 			"exchange": "NFO",
 			"symboltoken": "53376",
-			"tradingsymbol": "RAW_FALLBACK",
+			"tradingsymbol": " NIFTY03NOV2621000PE ",
 			"transactiontype": "SELL",
 			"producttype": "CARRYFORWARD",
 			"ordertype": "LIMIT",
@@ -92,7 +83,7 @@ func TestMasterTicker_TerminalFillAndNonTerminalFilter(t *testing.T) {
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 	masterID := uuid.New()
-	mt := NewMasterTicker(masterID, "api-1", "A123", "jwt-1", "feed-1", pub, fakeSymbolResolver{}, nil, WithOrderStreamURI(wsURL))
+	mt := NewMasterTicker(masterID, "api-1", "A123", "jwt-1", "feed-1", pub, nil, WithOrderStreamURI(wsURL))
 	mt.Start(context.Background())
 
 	select {
@@ -151,7 +142,7 @@ func TestMasterTicker_ReconnectTriggersCatchUp(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 	catchUpCh := make(chan struct{}, 2)
 
-	mt := NewMasterTicker(uuid.New(), "api-1", "A123", "jwt-1", "feed-1", &fakePublisher{}, nil, nil, WithOrderStreamURI(wsURL))
+	mt := NewMasterTicker(uuid.New(), "api-1", "A123", "jwt-1", "feed-1", &fakePublisher{}, nil, WithOrderStreamURI(wsURL))
 	mt.SetCatchUpHook(func(ctx context.Context) error {
 		catchUpCh <- struct{}{}
 		return nil
@@ -196,7 +187,7 @@ func TestMasterTicker_OrderDataEnvelopeAndExchUpdateTimestamp(t *testing.T) {
 				"orderstatus": "complete",
 				"exchange": "NFO",
 				"symboltoken": "53376",
-				"tradingsymbol": "RAW_FALLBACK",
+				"tradingsymbol": "NIFTY03NOV2621000PE",
 				"transactiontype": "BUY",
 				"producttype": "CARRYFORWARD",
 				"ordertype": "LIMIT",
@@ -219,7 +210,7 @@ func TestMasterTicker_OrderDataEnvelopeAndExchUpdateTimestamp(t *testing.T) {
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 	masterID := uuid.New()
-	mt := NewMasterTicker(masterID, "api-1", "A123", "jwt-1", "feed-1", pub, fakeSymbolResolver{}, nil, WithOrderStreamURI(wsURL))
+	mt := NewMasterTicker(masterID, "api-1", "A123", "jwt-1", "feed-1", pub, nil, WithOrderStreamURI(wsURL))
 	mt.Start(context.Background())
 
 	select {

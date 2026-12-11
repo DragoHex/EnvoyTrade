@@ -41,15 +41,6 @@ func (f *fakePub[T]) Publish(ctx context.Context, item T) error {
 	return nil
 }
 
-type fakeResolver struct{}
-
-func (fakeResolver) ResolveToSymbol(seg, tok string) (string, string, error) {
-	if seg == "NSE" && tok == "3045" {
-		return "NSE", "SBIN-EQ", nil
-	}
-	return "", "", domain.ErrNotFound
-}
-
 func TestCallback_MasterViaClientCodeParam(t *testing.T) {
 	masterID := uuid.New()
 	masterPub := &fakePub[domain.MasterFill]{}
@@ -61,7 +52,6 @@ func TestCallback_MasterViaClientCodeParam(t *testing.T) {
 			}{"A123": {id: masterID, role: "master"}},
 		},
 		MasterFills: masterPub,
-		Resolver:    fakeResolver{},
 	}
 
 	body := `{"orderid":"2010200001","uniqueorderid":"u-1","exchange":"NSE","symboltoken":"3045","tradingsymbol":"SBIN-EQ","transactiontype":"BUY","producttype":"DELIVERY","ordertype":"LIMIT","price":500,"filledshares":10,"averageprice":499.5,"status":"complete","updatetime":"20-Oct-2026 14:30:00"}`
@@ -84,7 +74,6 @@ func TestCallback_FollowerWithoutClientCodeFallback(t *testing.T) {
 	followerPub := &fakePub[domain.OrderUpdate]{}
 	h := &Handler{
 		FollowerUpdates: followerPub,
-		Resolver:        fakeResolver{},
 	}
 
 	body := `{"orderid":"2010200002","uniqueorderid":"u-2","exchange":"NSE","symboltoken":"3045","tradingsymbol":"SBIN-EQ","transactiontype":"SELL","producttype":"INTRADAY","ordertype":"MARKET","quantity":5,"filledshares":5,"averageprice":501,"orderstatus":"AB05"}`

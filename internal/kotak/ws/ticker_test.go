@@ -103,7 +103,6 @@ func TestMasterTicker_Execution(t *testing.T) {
 			wsURL,
 			queue,
 			nil,
-			nil,
 		)
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -186,7 +185,6 @@ func TestMasterTicker_Execution(t *testing.T) {
 			"trade-sid",
 			wsURL,
 			queue,
-			nil,
 			nil,
 		)
 
@@ -298,7 +296,6 @@ func TestMasterTicker_Execution(t *testing.T) {
 			wsURL,
 			queue,
 			nil,
-			nil,
 		)
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -351,7 +348,7 @@ func (m *mockProxyResolver) ProxyIPByAddress(ctx context.Context, ip string) (do
 
 func TestTickerFactory_CreateTicker(t *testing.T) {
 	queue := &mockFillQueue{}
-	factory := ws.NewMasterTickerFactory(queue, nil, nil)
+	factory := ws.NewMasterTickerFactory(queue, nil)
 	masterID := uuid.New()
 
 	t.Run("Positive: Empty AccessToken returns nil, nil to skip", func(t *testing.T) {
@@ -468,7 +465,7 @@ func TestTickerFactory_CreateTicker(t *testing.T) {
 
 		q := &mockFillQueue{}
 		wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-		ticker := ws.NewMasterTicker(masterID, "token", "sid", wsURL, q, nil, nil)
+		ticker := ws.NewMasterTicker(masterID, "token", "sid", wsURL, q, nil)
 
 		ticker.SetCatchUpHook(func(ctx context.Context) error {
 			atomic.AddInt32(&catchUpCalls, 1)
