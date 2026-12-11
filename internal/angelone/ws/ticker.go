@@ -16,7 +16,6 @@ import (
 	"envoytrade/internal/queue"
 	"envoytrade/internal/ticker"
 
-	"github.com/DragoHex/goangelone/models"
 	"github.com/DragoHex/goangelone/orderstream"
 	"github.com/google/uuid"
 )
@@ -236,16 +235,9 @@ func (t *MasterTicker) handleOrderUpdate(update orderstream.OrderUpdate) {
 		}
 	}
 
-	ts := domain.NowIST()
-	if rawTS := strings.TrimSpace(update.UpdateTime); rawTS != "" {
-		if parsed := domain.ParseIST(rawTS); !parsed.IsZero() {
-			ts = parsed
-		} else {
-			var bt models.BrokerTime
-			if err := bt.UnmarshalJSON([]byte(`"` + rawTS + `"`)); err == nil && !bt.IsZero() {
-				ts = bt.In(domain.IST)
-			}
-		}
+	ts := angelone.ParseOrderTimestamp(update.ExchOrderUpdate, update.UpdateTime, update.FillTime)
+	if ts.IsZero() {
+		ts = domain.NowIST()
 	}
 
 	txType := "BUY"

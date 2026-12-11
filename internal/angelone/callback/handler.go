@@ -77,21 +77,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	raw, _ := json.Marshal(p)
 
-	ts := domain.NowIST()
-	for _, cand := range []string{p.ExchOrderUpdate, p.UpdateTime, p.FillTime} {
-		s := strings.TrimSpace(cand)
-		if s == "" {
-			continue
-		}
-		if parsed := domain.ParseIST(s); !parsed.IsZero() {
-			ts = parsed
-			break
-		}
-		var bt models.BrokerTime
-		if err := bt.UnmarshalJSON([]byte(`"` + s + `"`)); err == nil && !bt.IsZero() {
-			ts = bt.In(domain.IST)
-			break
-		}
+	ts := angelone.ParseOrderTimestamp(p.ExchOrderUpdate, p.UpdateTime, p.FillTime)
+	if ts.IsZero() {
+		ts = domain.NowIST()
 	}
 
 	avgPrice := p.AveragePrice

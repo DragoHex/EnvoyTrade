@@ -168,3 +168,76 @@ func TestMasterTicker_ReconnectTriggersCatchUp(t *testing.T) {
 		t.Fatalf("Stop error = %v", err)
 	}
 }
+
+func TestMasterTicker_OrderDataEnvelopeAndExchUpdateTimestamp(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	pub := &fakePublisher{ch: make(chan domain.MasterFill, 4)}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := testUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		// Non-JSON keepalive and AB00 greeting should be ignored silently
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("pong"))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"user-id":"A123","status-code":"200","order-status":"AB00","orderData":{}}`))
+
+		// Nested orderData fill with placement time 10:00:00 and exchange update time 14:35:00
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{
+			"user-id": "A123",
+			"status-code": "200",
+			"order-status": "AB05",
+			"orderData": {
+				"orderid": "2010200999",
+				"uniqueorderid": "uid-999",
+				"status": "complete",
+				"orderstatus": "complete",
+				"exchange": "NFO",
+				"symboltoken": "53376",
+				"tradingsymbol": "RAW_FALLBACK",
+				"transactiontype": "BUY",
+				"producttype": "CARRYFORWARD",
+				"ordertype": "LIMIT",
+				"filledshares": "65",
+				"averageprice": 131.75,
+				"updatetime": "20-Oct-2026 10:00:00",
+				"exchorderupdatetime": "20-Oct-2026 14:35:00",
+				"filltime": "14:35:00",
+				"ordertag": "ET777"
+			}
+		}`))
+
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	masterID := uuid.New()
+	mt := NewMasterTicker(masterID, "api-1", "A123", "jwt-1", "feed-1", pub, fakeSymbolResolver{}, nil, WithOrderStreamURI(wsURL))
+	mt.Start(context.Background())
+
+	select {
+	case fill := <-pub.ch:
+		if fill.BrokerOrderID != "2010200999" || fill.Tradingsymbol != "NIFTY03NOV2621000PE" {
+			t.Errorf("unexpected fill symbol/id: %+v", fill)
+		}
+		if fill.OrderTimestamp.Hour() != 14 || fill.OrderTimestamp.Minute() != 35 {
+			t.Errorf("OrderTimestamp = %v, want 14:35:00 IST from exchorderupdatetime", fill.OrderTimestamp)
+		}
+		if fill.FilledQuantity != 65 || !fill.AveragePrice.Equal(decimal.NewFromFloat(131.75)) {
+			t.Errorf("unexpected fill qty/price: %+v", fill)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for wrapped orderData MasterFill")
+	}
+
+	if err := mt.Stop(); err != nil {
+		t.Fatalf("Stop error = %v", err)
+	}
+}
