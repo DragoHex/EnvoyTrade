@@ -2663,5 +2663,123 @@ func TestInstrumentSecurityIDByBroker_IsolationAndExpiry(t *testing.T) {
 	}
 }
 
+func TestInstrumentSymbolBySecurityIDByBroker_IsolationAndExpiry(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	pastExp := time.Now().UTC().AddDate(0, 0, -5)
+	futureExp := time.Now().UTC().AddDate(0, 0, 10)
+
+	seed := []domain.Instrument{
+		{
+			InstrumentToken: 1100000147951,
+			Broker:          "dhan",
+			Exchange:        "NFO",
+			Tradingsymbol:   "TMPV-Dec2026-270-CE",
+			LotSize:         1600,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      "147951",
+			ExchangeSegment: "NSE_FNO",
+			Expiry:          &futureExp,
+		},
+		{
+			InstrumentToken: 1200000000999,
+			Broker:          "dhan",
+			Exchange:        "MCX",
+			Tradingsymbol:   "GOLDM-FUT-DHAN",
+			LotSize:         1,
+			TickSize:        decimal.RequireFromString("1.00"),
+			SecurityID:      "999",
+			ExchangeSegment: "MCX_COMM",
+			Expiry:          &futureExp,
+		},
+		{
+			InstrumentToken: 2200000000999,
+			Broker:          "kotakneo",
+			Exchange:        "MCX",
+			Tradingsymbol:   "GOLDM-FUT-KOTAK",
+			LotSize:         1,
+			TickSize:        decimal.RequireFromString("1.00"),
+			SecurityID:      "999",
+			ExchangeSegment: "MCX_COMM",
+			Expiry:          &futureExp,
+		},
+		{
+			InstrumentToken: 1100000055555,
+			Broker:          "dhan",
+			Exchange:        "NFO",
+			Tradingsymbol:   "NIFTY-OLD-EXP",
+			LotSize:         50,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      "55555",
+			ExchangeSegment: "NSE_FNO",
+			Expiry:          &pastExp,
+		},
+		{
+			InstrumentToken: 1100000055556,
+			Broker:          "dhan",
+			Exchange:        "NFO",
+			Tradingsymbol:   "NIFTY-ACTIVE-EXP",
+			LotSize:         75,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      "55555",
+			ExchangeSegment: "NSE_FNO",
+			Expiry:          &futureExp,
+		},
+		{
+			InstrumentToken: 1000000011536,
+			Broker:          "dhan",
+			Exchange:        "NSE",
+			Tradingsymbol:   "TCS",
+			LotSize:         1,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      "11536",
+			ExchangeSegment: "NSE_EQ",
+		},
+	}
+	if err := s.BatchInsertInstruments(ctx, seed); err != nil {
+		t.Fatalf("BatchInsertInstruments: %v", err)
+	}
+
+	// Positive: Dhan F&O exact + case-insensitive segment
+	ex, sym, lot, tick, err := s.InstrumentSymbolBySecurityIDByBroker(ctx, "dhan", "nse_fno", "147951")
+	if err != nil || ex != "NFO" || sym != "TMPV-Dec2026-270-CE" || lot != 1600 || !tick.Equal(decimal.RequireFromString("0.05")) {
+		t.Errorf("dhan 147951 = (%q,%q,%d,%s,%v), want (NFO,TMPV-Dec2026-270-CE,1600,0.05,nil)", ex, sym, lot, tick, err)
+	}
+
+	// Positive: Broker isolation on shared MCX_COMM segment & security_id
+	ex, sym, _, _, err = s.InstrumentSymbolBySecurityIDByBroker(ctx, "dhan", "MCX_COMM", "999")
+	if err != nil || ex != "MCX" || sym != "GOLDM-FUT-DHAN" {
+		t.Errorf("dhan MCX_COMM:999 = (%q,%q,%v), want (MCX,GOLDM-FUT-DHAN,nil)", ex, sym, err)
+	}
+	ex, sym, _, _, err = s.InstrumentSymbolBySecurityIDByBroker(ctx, "kotak", "MCX_COMM", "999")
+	if err != nil || ex != "MCX" || sym != "GOLDM-FUT-KOTAK" {
+		t.Errorf("kotak MCX_COMM:999 = (%q,%q,%v), want (MCX,GOLDM-FUT-KOTAK,nil)", ex, sym, err)
+	}
+
+	// Edge: Prefers active non-expired contract when security_id collides across expiries
+	_, sym, lot, _, err = s.InstrumentSymbolBySecurityIDByBroker(ctx, "dhan", "NSE_FNO", "55555")
+	if err != nil || sym != "NIFTY-ACTIVE-EXP" || lot != 75 {
+		t.Errorf("expected active expiry row (NIFTY-ACTIVE-EXP,75), got (%q,%d,%v)", sym, lot, err)
+	}
+
+	// Edge: NULL expiry (equity) resolves cleanly
+	ex, sym, lot, _, err = s.InstrumentSymbolBySecurityIDByBroker(ctx, "dhan", "NSE_EQ", "11536")
+	if err != nil || ex != "NSE" || sym != "TCS" || lot != 1 {
+		t.Errorf("dhan NSE_EQ:11536 = (%q,%q,%d,%v), want (NSE,TCS,1,nil)", ex, sym, lot, err)
+	}
+
+	// Negative: Unknown security_id, wrong broker, empty inputs
+	if _, _, _, _, err := s.InstrumentSymbolBySecurityIDByBroker(ctx, "dhan", "NSE_FNO", "999999"); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("expected ErrNotFound for unknown security_id, got %v", err)
+	}
+	if _, _, _, _, err := s.InstrumentSymbolBySecurityIDByBroker(ctx, "angelone", "NSE_FNO", "147951"); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("expected ErrNotFound for wrong broker, got %v", err)
+	}
+	if _, _, _, _, err := s.InstrumentSymbolBySecurityIDByBroker(ctx, "dhan", "", "147951"); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("expected ErrNotFound for empty segment, got %v", err)
+	}
+}
+
 
 

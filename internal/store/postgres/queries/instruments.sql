@@ -62,6 +62,36 @@ ORDER BY
     expiry ASC NULLS LAST
 LIMIT 1;
 
+-- name: InstrumentSymbolBySecurityIDByBroker :one
+SELECT
+    exchange,
+    tradingsymbol,
+    lot_size,
+    COALESCE(tick_size, 0.05)::numeric(10,4) AS tick_size
+FROM instruments
+WHERE broker = $1
+  AND UPPER(COALESCE(exchange_segment, '')) = UPPER($2)
+  AND security_id = $3
+ORDER BY
+    CASE WHEN expiry >= CURRENT_DATE THEN 0 ELSE 1 END,
+    expiry ASC NULLS LAST
+LIMIT 1;
+
+-- name: InstrumentSymbolBySecurityID :one
+SELECT
+    exchange,
+    tradingsymbol,
+    lot_size,
+    COALESCE(tick_size, 0.05)::numeric(10,4) AS tick_size,
+    broker
+FROM instruments
+WHERE UPPER(COALESCE(exchange_segment, '')) = UPPER($1)
+  AND security_id = $2
+ORDER BY
+    CASE WHEN expiry >= CURRENT_DATE THEN 0 ELSE 1 END,
+    expiry ASC NULLS LAST
+LIMIT 1;
+
 -- name: PruneInstrumentsByBroker :execrows
 DELETE FROM instruments WHERE broker = $1;
 

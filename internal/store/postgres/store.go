@@ -1276,18 +1276,24 @@ LIMIT 1;`
 	return tickSize, err
 }
 
-// InstrumentSecurityIDByBroker resolves native (security_id, exchange_segment, lot_size)
-// strictly within the specified broker so shared symbols never leak across brokers.
-func (s *Store) InstrumentSecurityIDByBroker(ctx context.Context, broker, exchange, tradingsymbol string) (string, string, int, error) {
+func canonicalBrokerName(broker string) string {
 	b := strings.ToLower(strings.TrimSpace(broker))
 	switch b {
 	case "angel":
-		b = "angelone"
+		return "angelone"
 	case "kotak":
-		b = "kotakneo"
+		return "kotakneo"
 	case "zerodha":
-		b = "kite"
+		return "kite"
+	default:
+		return b
 	}
+}
+
+// InstrumentSecurityIDByBroker resolves native (security_id, exchange_segment, lot_size)
+// strictly within the specified broker so shared symbols never leak across brokers.
+func (s *Store) InstrumentSecurityIDByBroker(ctx context.Context, broker, exchange, tradingsymbol string) (string, string, int, error) {
+	b := canonicalBrokerName(broker)
 	row, err := s.queries.InstrumentSecurityIDByBroker(ctx, sqlcgen.InstrumentSecurityIDByBrokerParams{
 		Broker:        b,
 		Exchange:      exchange,
@@ -1300,6 +1306,50 @@ func (s *Store) InstrumentSecurityIDByBroker(ctx context.Context, broker, exchan
 		return "", "", 0, fmt.Errorf("instrument security id by broker (%s %s:%s): %w", b, exchange, tradingsymbol, err)
 	}
 	return row.SecurityID, row.ExchangeSegment, int(row.LotSize), nil
+}
+
+// InstrumentSymbolBySecurityIDByBroker resolves canonical (exchange, tradingsymbol, lot_size, tick_size)
+// from Postgres for a broker's (exchange_segment, security_id). Returns domain.ErrNotFound if absent.
+func (s *Store) InstrumentSymbolBySecurityIDByBroker(ctx context.Context, broker, exchangeSegment, securityID string) (string, string, int, decimal.Decimal, error) {
+	b := canonicalBrokerName(broker)
+	seg := strings.TrimSpace(exchangeSegment)
+	secID := strings.TrimSpace(securityID)
+	if b == "" || seg == "" || secID == "" {
+		return "", "", 0, decimal.Zero, domain.ErrNotFound
+	}
+	row, err := s.queries.InstrumentSymbolBySecurityIDByBroker(ctx, sqlcgen.InstrumentSymbolBySecurityIDByBrokerParams{
+		Broker:          b,
+		ExchangeSegment: seg,
+		SecurityID:      secID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", 0, decimal.Zero, domain.ErrNotFound
+	}
+	if err != nil {
+		return "", "", 0, decimal.Zero, fmt.Errorf("instrument symbol by security id (%s %s:%s): %w", b, seg, secID, err)
+	}
+	return row.Exchange, row.Tradingsymbol, int(row.LotSize), row.TickSize, nil
+}
+
+// InstrumentSymbolBySecurityID resolves canonical (exchange, tradingsymbol, lot_size, tick_size, broker)
+// across brokers for an (exchange_segment, security_id) pair. Returns domain.ErrNotFound if absent.
+func (s *Store) InstrumentSymbolBySecurityID(ctx context.Context, exchangeSegment, securityID string) (string, string, int, decimal.Decimal, string, error) {
+	seg := strings.TrimSpace(exchangeSegment)
+	secID := strings.TrimSpace(securityID)
+	if seg == "" || secID == "" {
+		return "", "", 0, decimal.Zero, "", domain.ErrNotFound
+	}
+	row, err := s.queries.InstrumentSymbolBySecurityID(ctx, sqlcgen.InstrumentSymbolBySecurityIDParams{
+		ExchangeSegment: seg,
+		SecurityID:      secID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", 0, decimal.Zero, "", domain.ErrNotFound
+	}
+	if err != nil {
+		return "", "", 0, decimal.Zero, "", fmt.Errorf("instrument symbol by security id (%s:%s): %w", seg, secID, err)
+	}
+	return row.Exchange, row.Tradingsymbol, int(row.LotSize), row.TickSize, row.Broker, nil
 }
 
 // InstrumentSecurityID resolves native (security_id, exchange_segment, lot_size) for an

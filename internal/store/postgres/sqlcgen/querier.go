@@ -72,6 +72,8 @@ type Querier interface {
 	InstrumentLotSize(ctx context.Context, arg InstrumentLotSizeParams) (int32, error)
 	InstrumentSecurityID(ctx context.Context, arg InstrumentSecurityIDParams) (InstrumentSecurityIDRow, error)
 	InstrumentSecurityIDByBroker(ctx context.Context, arg InstrumentSecurityIDByBrokerParams) (InstrumentSecurityIDByBrokerRow, error)
+	InstrumentSymbolBySecurityID(ctx context.Context, arg InstrumentSymbolBySecurityIDParams) (InstrumentSymbolBySecurityIDRow, error)
+	InstrumentSymbolBySecurityIDByBroker(ctx context.Context, arg InstrumentSymbolBySecurityIDByBrokerParams) (InstrumentSymbolBySecurityIDByBrokerRow, error)
 	LatestMasterFill(ctx context.Context, masterID uuid.UUID) (LatestMasterFillRow, error)
 	ListAccountHoldings(ctx context.Context, accountID uuid.UUID) ([]AccountHolding, error)
 	ListAccountHoldingsPaginated(ctx context.Context, arg ListAccountHoldingsPaginatedParams) ([]AccountHolding, error)

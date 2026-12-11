@@ -206,6 +206,78 @@ func (q *Queries) InstrumentSecurityIDByBroker(ctx context.Context, arg Instrume
 	return i, err
 }
 
+const instrumentSymbolBySecurityID = `-- name: InstrumentSymbolBySecurityID :one
+SELECT
+    exchange,
+    tradingsymbol,
+    lot_size,
+    COALESCE(tick_size, 0.05)::numeric(10,4) AS tick_size,
+    broker
+FROM instruments
+WHERE UPPER(COALESCE(exchange_segment, '')) = UPPER($1)
+  AND security_id = $2
+ORDER BY
+    CASE WHEN expiry >= CURRENT_DATE THEN 0 ELSE 1 END,
+    expiry ASC NULLS LAST
+LIMIT 1
+`
+
+type InstrumentSymbolBySecurityIDParams struct {
+	ExchangeSegment string
+	SecurityID      string
+}
+
+type InstrumentSymbolBySecurityIDRow struct {
+	Exchange      string
+	Tradingsymbol string
+	LotSize       int32
+	TickSize      decimal.Decimal
+	Broker        string
+}
+
+func (q *Queries) InstrumentSymbolBySecurityID(ctx context.Context, arg InstrumentSymbolBySecurityIDParams) (InstrumentSymbolBySecurityIDRow, error) {
+	row := q.db.QueryRow(ctx, instrumentSymbolBySecurityID, arg.ExchangeSegment, arg.SecurityID)
+	var i InstrumentSymbolBySecurityIDRow
+	err := row.Scan(&i.Exchange, &i.Tradingsymbol, &i.LotSize, &i.TickSize, &i.Broker)
+	return i, err
+}
+
+const instrumentSymbolBySecurityIDByBroker = `-- name: InstrumentSymbolBySecurityIDByBroker :one
+SELECT
+    exchange,
+    tradingsymbol,
+    lot_size,
+    COALESCE(tick_size, 0.05)::numeric(10,4) AS tick_size
+FROM instruments
+WHERE broker = $1
+  AND UPPER(COALESCE(exchange_segment, '')) = UPPER($2)
+  AND security_id = $3
+ORDER BY
+    CASE WHEN expiry >= CURRENT_DATE THEN 0 ELSE 1 END,
+    expiry ASC NULLS LAST
+LIMIT 1
+`
+
+type InstrumentSymbolBySecurityIDByBrokerParams struct {
+	Broker          string
+	ExchangeSegment string
+	SecurityID      string
+}
+
+type InstrumentSymbolBySecurityIDByBrokerRow struct {
+	Exchange      string
+	Tradingsymbol string
+	LotSize       int32
+	TickSize      decimal.Decimal
+}
+
+func (q *Queries) InstrumentSymbolBySecurityIDByBroker(ctx context.Context, arg InstrumentSymbolBySecurityIDByBrokerParams) (InstrumentSymbolBySecurityIDByBrokerRow, error) {
+	row := q.db.QueryRow(ctx, instrumentSymbolBySecurityIDByBroker, arg.Broker, arg.ExchangeSegment, arg.SecurityID)
+	var i InstrumentSymbolBySecurityIDByBrokerRow
+	err := row.Scan(&i.Exchange, &i.Tradingsymbol, &i.LotSize, &i.TickSize)
+	return i, err
+}
+
 const pruneInstrumentsByBroker = `-- name: PruneInstrumentsByBroker :execrows
 DELETE FROM instruments WHERE broker = $1
 `
