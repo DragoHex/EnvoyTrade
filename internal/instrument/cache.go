@@ -29,6 +29,14 @@ type securityIDByBrokerStore interface {
 	InstrumentSecurityIDByBroker(ctx context.Context, broker, exchange, tradingsymbol string) (string, string, int, error)
 }
 
+type symbolBySecurityIDByBrokerStore interface {
+	InstrumentSymbolBySecurityIDByBroker(ctx context.Context, broker, exchangeSegment, securityID string) (string, string, int, decimal.Decimal, error)
+}
+
+type symbolBySecurityIDStore interface {
+	InstrumentSymbolBySecurityID(ctx context.Context, exchangeSegment, securityID string) (string, string, int, decimal.Decimal, string, error)
+}
+
 // Info holds the cached metadata for a single instrument.
 type Info struct {
 	LotSize         int
@@ -41,14 +49,15 @@ type Info struct {
 
 // Cache provides a thread-safe, pre-allocated in-memory cache for instrument metadata.
 type Cache struct {
-	mu           sync.RWMutex
-	capacity     int
-	entries      map[string]Info   // key: "EXCHANGE:TRADINGSYMBOL"
-	canonicalMap map[string]Info   // key: "CANONICAL_KEY:TARGET_BROKER"
-	revSec       map[string]string // key: "EXCHANGE_SEGMENT:SECURITY_ID" -> "EXCHANGE:TRADINGSYMBOL"
-	store        Store
-	logger       *slog.Logger
-	lastAutoLoad time.Time
+	mu             sync.RWMutex
+	capacity       int
+	entries        map[string]Info   // key: "EXCHANGE:TRADINGSYMBOL"
+	canonicalMap   map[string]Info   // key: "CANONICAL_KEY:TARGET_BROKER"
+	revSec         map[string]string // key: "EXCHANGE_SEGMENT:SECURITY_ID" -> "EXCHANGE:TRADINGSYMBOL"
+	revSecByBroker map[string]string // key: "BROKER:EXCHANGE_SEGMENT:SECURITY_ID" -> "EXCHANGE:TRADINGSYMBOL"
+	store          Store
+	logger         *slog.Logger
+	lastAutoLoad   time.Time
 }
 
 // NewCache constructs a Cache with pre-allocated map capacity.
@@ -57,12 +66,13 @@ func NewCache(capacity int, store Store, logger *slog.Logger) *Cache {
 		capacity = 20000
 	}
 	return &Cache{
-		capacity:     capacity,
-		entries:      make(map[string]Info, capacity),
-		canonicalMap: make(map[string]Info, capacity),
-		revSec:       make(map[string]string, capacity),
-		store:        store,
-		logger:       logger,
+		capacity:       capacity,
+		entries:        make(map[string]Info, capacity),
+		canonicalMap:   make(map[string]Info, capacity),
+		revSec:         make(map[string]string, capacity),
+		revSecByBroker: make(map[string]string, capacity),
+		store:          store,
+		logger:         logger,
 	}
 }
 
@@ -90,6 +100,7 @@ func (c *Cache) AutoLoadActiveFO(ctx context.Context) error {
 
 	clear(c.entries)
 	clear(c.revSec)
+	clear(c.revSecByBroker)
 	clear(c.canonicalMap)
 
 	loaded := 0
@@ -112,6 +123,9 @@ func (c *Cache) AutoLoadActiveFO(ctx context.Context) error {
 		if inst.ExchangeSegment != "" && inst.SecurityID != "" {
 			revKey := strings.ToUpper(strings.TrimSpace(inst.ExchangeSegment)) + ":" + strings.TrimSpace(inst.SecurityID)
 			c.revSec[revKey] = key
+			if b := canonicalDBBroker(inst.Broker); b != "" {
+				c.revSecByBroker[b+":"+revKey] = key
+			}
 		}
 
 		// Register canonical cross-broker index
@@ -551,6 +565,9 @@ func (c *Cache) ResolveForBroker(targetBroker, exchange, tradingsymbol string) (
 				if exSeg != "" && secID != "" {
 					revKey := strings.ToUpper(strings.TrimSpace(exSeg)) + ":" + strings.TrimSpace(secID)
 					c.revSec[revKey] = key
+					if dbB := canonicalDBBroker(tb); dbB != "" {
+						c.revSecByBroker[dbB+":"+revKey] = key
+					}
 				}
 			}
 			c.mu.Unlock()
@@ -687,29 +704,114 @@ func (c *Cache) ResolveToSecurityID(exchange, tradingsymbol string) (string, str
 	return exSeg, secID, lot, err
 }
 
-// ResolveToSymbol maps Dhan's (exchangeSegment, securityID) to canonical (exchange, tradingsymbol).
+// ResolveToSymbolForBroker maps a broker's (exchangeSegment, securityID) to canonical
+// (exchange, tradingsymbol), checking the in-memory reverse cache first and falling back
+// to Postgres on a miss (updating the cache on hit).
+func (c *Cache) ResolveToSymbolForBroker(broker, exchangeSegment, securityID string) (string, string, error) {
+	return c.resolveToSymbol(canonicalDBBroker(broker), exchangeSegment, securityID)
+}
+
+// ResolveToSymbol maps (exchangeSegment, securityID) to canonical (exchange, tradingsymbol),
+// checking the in-memory reverse cache first and falling back to Postgres on a miss.
 func (c *Cache) ResolveToSymbol(exchangeSegment, securityID string) (string, string, error) {
+	return c.resolveToSymbol("", exchangeSegment, securityID)
+}
+
+func (c *Cache) resolveToSymbol(dbBroker, exchangeSegment, securityID string) (string, string, error) {
 	seg := strings.ToUpper(strings.TrimSpace(exchangeSegment))
 	secID := strings.TrimSpace(securityID)
 	if seg == "" || secID == "" {
 		return "", "", fmt.Errorf("%w: empty segment or securityId", domain.ErrNotFound)
 	}
 
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
 	revKey := seg + ":" + secID
-	if canonKey, ok := c.revSec[revKey]; ok {
-		parts := strings.SplitN(canonKey, ":", 2)
-		if len(parts) == 2 {
-			if info, ok := c.entries[canonKey]; ok && info.Tradingsymbol != "" {
-				return parts[0], info.Tradingsymbol, nil
-			}
-			return parts[0], parts[1], nil
-		}
+
+	c.mu.RLock()
+	var canonKey string
+	var ok bool
+	if dbBroker != "" {
+		canonKey, ok = c.revSecByBroker[dbBroker+":"+revKey]
+	} else {
+		canonKey, ok = c.revSec[revKey]
+	}
+	if ok {
+		ex, sym := c.symbolFromCanonKeyLocked(canonKey)
+		c.mu.RUnlock()
+		return ex, sym, nil
+	}
+	c.mu.RUnlock()
+
+	if c.store == nil {
+		return "", "", fmt.Errorf("%w: %s:%s", domain.ErrNotFound, exchangeSegment, securityID)
 	}
 
-	return "", "", fmt.Errorf("%w: %s:%s", domain.ErrNotFound, exchangeSegment, securityID)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var (
+		ex, sym, foundBroker string
+		lot                  int
+		tick                 decimal.Decimal
+		err                  error
+		queried              bool
+	)
+	if dbBroker != "" {
+		if bs, ok := c.store.(symbolBySecurityIDByBrokerStore); ok {
+			queried = true
+			foundBroker = dbBroker
+			ex, sym, lot, tick, err = bs.InstrumentSymbolBySecurityIDByBroker(ctx, dbBroker, seg, secID)
+		}
+	}
+	if !queried {
+		if us, ok := c.store.(symbolBySecurityIDStore); ok {
+			queried = true
+			ex, sym, lot, tick, foundBroker, err = us.InstrumentSymbolBySecurityID(ctx, seg, secID)
+		}
+	}
+	if !queried {
+		return "", "", fmt.Errorf("%w: %s:%s", domain.ErrNotFound, exchangeSegment, securityID)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("resolve symbol (%s:%s): %w", exchangeSegment, securityID, err)
+	}
+
+	ex = strings.ToUpper(strings.TrimSpace(ex))
+	sym = strings.TrimSpace(sym)
+	canonKey = ex + ":" + strings.ToUpper(sym)
+
+	c.mu.Lock()
+	if len(c.entries) < c.capacity {
+		if _, exists := c.entries[canonKey]; !exists {
+			c.entries[canonKey] = Info{
+				LotSize:         lot,
+				TickSize:        tick,
+				SecurityID:      secID,
+				ExchangeSegment: seg,
+				Tradingsymbol:   sym,
+				Broker:          foundBroker,
+			}
+		}
+	}
+	if len(c.revSec) < c.capacity {
+		c.revSec[revKey] = canonKey
+	}
+	if b := canonicalDBBroker(foundBroker); b != "" && len(c.revSecByBroker) < c.capacity {
+		c.revSecByBroker[b+":"+revKey] = canonKey
+	}
+	c.mu.Unlock()
+
+	return ex, sym, nil
+}
+
+func (c *Cache) symbolFromCanonKeyLocked(canonKey string) (string, string) {
+	parts := strings.SplitN(canonKey, ":", 2)
+	if len(parts) != 2 {
+		return "", ""
+	}
+	if info, ok := c.entries[canonKey]; ok && info.Tradingsymbol != "" {
+		return parts[0], info.Tradingsymbol
+	}
+	return parts[0], parts[1]
 }
 
 // Count returns the number of currently cached instruments.
