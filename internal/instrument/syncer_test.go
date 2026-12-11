@@ -49,6 +49,19 @@ func (m *mockSyncerStore) BatchInsertInstruments(ctx context.Context, instrument
 	return nil
 }
 
+func (m *mockSyncerStore) ReplaceBrokerInstruments(ctx context.Context, broker string, instruments []domain.Instrument) (int64, error) {
+	prevPruned := m.prunedBroker
+	pruned, err := m.PruneInstrumentsByBroker(ctx, broker)
+	if err != nil {
+		return 0, err
+	}
+	if err := m.BatchInsertInstruments(ctx, instruments); err != nil {
+		m.prunedBroker = prevPruned
+		return 0, err
+	}
+	return pruned, nil
+}
+
 func (m *mockSyncerStore) VacuumInstruments(ctx context.Context) error {
 	m.vacuumCalls++
 	return nil

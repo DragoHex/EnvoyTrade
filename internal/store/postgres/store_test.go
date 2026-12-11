@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -2062,6 +2063,108 @@ func TestStore_Instruments_AllowsMultipleTokensForSameSymbol(t *testing.T) {
 	}
 }
 
+func TestReplaceBrokerInstruments_AtomicAndRollback(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	// Seed existing angelone and kite rows.
+	seed := []domain.Instrument{
+		{
+			InstrumentToken: 3000000003045,
+			Broker:          "angelone",
+			Exchange:        "NSE",
+			Tradingsymbol:   "SBIN-EQ",
+			LotSize:         1,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      "3045",
+			ExchangeSegment: "NSE",
+		},
+		{
+			InstrumentToken: 12345,
+			Broker:          "kite",
+			Exchange:        "NSE",
+			Tradingsymbol:   "SBIN",
+			LotSize:         1,
+			TickSize:        decimal.RequireFromString("0.05"),
+		},
+	}
+	if err := s.BatchInsertInstruments(ctx, seed); err != nil {
+		t.Fatalf("seed BatchInsertInstruments: %v", err)
+	}
+
+	// Positive: atomic replace swaps angelone rows while leaving kite intact.
+	nextAngel := []domain.Instrument{
+		{
+			InstrumentToken: 3000000010099,
+			Broker:          "angelone",
+			Exchange:        "NSE",
+			Tradingsymbol:   "GODREJCP-EQ",
+			LotSize:         1,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      "10099",
+			ExchangeSegment: "NSE",
+		},
+		{
+			InstrumentToken: 3500000010099,
+			Broker:          "angelone",
+			Exchange:        "CDS",
+			Tradingsymbol:   "JPYINR27JAN55.75PE",
+			LotSize:         1000,
+			TickSize:        decimal.RequireFromString("0.25"),
+			SecurityID:      "10099",
+			ExchangeSegment: "CDS",
+		},
+	}
+	pruned, err := s.ReplaceBrokerInstruments(ctx, "angelone", nextAngel)
+	if err != nil {
+		t.Fatalf("ReplaceBrokerInstruments positive: %v", err)
+	}
+	if pruned != 1 {
+		t.Errorf("pruned = %d, want 1", pruned)
+	}
+	counts, err := s.InstrumentCountByBroker(ctx)
+	if err != nil {
+		t.Fatalf("InstrumentCountByBroker: %v", err)
+	}
+	if counts["angelone"] != 2 || counts["kite"] != 1 {
+		t.Errorf("counts = %+v, want angelone=2 kite=1", counts)
+	}
+
+	// Negative: duplicate instrument_token within the replacement batch fails mid-tx and rolls back the DELETE.
+	badBatch := []domain.Instrument{
+		{
+			InstrumentToken: 3000000099999,
+			Broker:          "angelone",
+			Exchange:        "NSE",
+			Tradingsymbol:   "DUP1-EQ",
+			LotSize:         1,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      "99999",
+			ExchangeSegment: "NSE",
+		},
+		{
+			InstrumentToken: 3000000099999,
+			Broker:          "angelone",
+			Exchange:        "NSE",
+			Tradingsymbol:   "DUP2-EQ",
+			LotSize:         1,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      "99999",
+			ExchangeSegment: "NSE",
+		},
+	}
+	if _, err := s.ReplaceBrokerInstruments(ctx, "angelone", badBatch); err == nil {
+		t.Fatal("expected error when batch contains duplicate instrument_token")
+	}
+	countsAfter, err := s.InstrumentCountByBroker(ctx)
+	if err != nil {
+		t.Fatalf("InstrumentCountByBroker after rollback: %v", err)
+	}
+	if countsAfter["angelone"] != 2 || countsAfter["kite"] != 1 {
+		t.Errorf("rollback failed: counts = %+v, want angelone=2 kite=1", countsAfter)
+	}
+}
+
 func TestDeleteGroup_ReleasingAccounts_Default(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
@@ -2379,6 +2482,184 @@ func TestSwitchAccountRole_ConflictAndNotFound(t *testing.T) {
 	})
 	if !errors.Is(err, domain.ErrNotFound) {
 		t.Errorf("SwitchAccountRole unknown id: err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestActiveFOInstrumentsForCache_PartitionedAndIndexPriority(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	now := time.Now().UTC()
+	nearExp := now.AddDate(0, 0, 2)
+	monthlyExp := now.AddDate(0, 0, 14)
+
+	// Seed 4,005 dhan rows: 4,002 alphabetical stock options at nearExp + 3 NIFTY index options at monthlyExp
+	batch := make([]domain.Instrument, 0, 4020)
+	for i := 0; i < 4002; i++ {
+		batch = append(batch, domain.Instrument{
+			InstrumentToken: int64(1100000000000 + i + 1),
+			Broker:          "dhan",
+			Exchange:        "NSE",
+			Tradingsymbol:   fmt.Sprintf("AARTIIND-Dec2026-%05d-CE", 500+i),
+			LotSize:         100,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      fmt.Sprintf("%d", 10000+i),
+			ExchangeSegment: "NSE_FNO",
+			Expiry:          &nearExp,
+		})
+	}
+	for i := 0; i < 3; i++ {
+		batch = append(batch, domain.Instrument{
+			InstrumentToken: int64(1100000090000 + i + 1),
+			Broker:          "dhan",
+			Exchange:        "NSE",
+			Tradingsymbol:   fmt.Sprintf("NIFTY-Dec2026-%d-CE", 24000+i*100),
+			LotSize:         75,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      fmt.Sprintf("%d", 90000+i),
+			ExchangeSegment: "NSE_FNO",
+			Expiry:          &monthlyExp,
+		})
+	}
+
+	// Seed angelone, kite, kotakneo contracts
+	batch = append(batch,
+		domain.Instrument{
+			InstrumentToken: 3100000051001,
+			Broker:          "angelone",
+			Exchange:        "NFO",
+			Tradingsymbol:   "NIFTY29DEC2624000CE",
+			LotSize:         75,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      "51001",
+			ExchangeSegment: "NFO",
+			Expiry:          &monthlyExp,
+		},
+		domain.Instrument{
+			InstrumentToken: 550001,
+			Broker:          "kite",
+			Exchange:        "NFO",
+			Tradingsymbol:   "NIFTY26DEC24000CE",
+			LotSize:         75,
+			TickSize:        decimal.RequireFromString("0.05"),
+			ExchangeSegment: "NFO",
+			Expiry:          &monthlyExp,
+		},
+		domain.Instrument{
+			InstrumentToken: 2100000051001,
+			Broker:          "kotakneo",
+			Exchange:        "NFO",
+			Tradingsymbol:   "NIFTY26DEC24000CE",
+			LotSize:         75,
+			TickSize:        decimal.RequireFromString("0.05"),
+			ExchangeSegment: "nse_fo",
+			Expiry:          &monthlyExp,
+		},
+	)
+
+	if err := s.BatchInsertInstruments(ctx, batch); err != nil {
+		t.Fatalf("BatchInsertInstruments: %v", err)
+	}
+
+	loaded, err := s.ActiveFOInstrumentsForCache(ctx)
+	if err != nil {
+		t.Fatalf("ActiveFOInstrumentsForCache: %v", err)
+	}
+
+	counts := map[string]int{}
+	hasDhanNifty := false
+	for _, ins := range loaded {
+		counts[ins.Broker]++
+		if ins.Broker == "dhan" && strings.HasPrefix(ins.Tradingsymbol, "NIFTY-") {
+			hasDhanNifty = true
+		}
+	}
+	if counts["dhan"] != 4000 {
+		t.Errorf("dhan loaded = %d, want 4000 (per-broker cap)", counts["dhan"])
+	}
+	if !hasDhanNifty {
+		t.Error("expected monthly NIFTY index contracts to be prioritized ahead of alphabetical stock options")
+	}
+	if counts["angelone"] != 1 || counts["kite"] != 1 || counts["kotakneo"] != 1 {
+		t.Errorf("non-dhan brokers starved: counts = %+v", counts)
+	}
+}
+
+func TestInstrumentSecurityIDByBroker_IsolationAndExpiry(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	pastExp := time.Now().UTC().AddDate(0, 0, -5)
+	futureExp := time.Now().UTC().AddDate(0, 0, 10)
+
+	seed := []domain.Instrument{
+		{
+			InstrumentToken: 1000000003045,
+			Broker:          "dhan",
+			Exchange:        "NSE",
+			Tradingsymbol:   "SBIN",
+			LotSize:         1,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      "3045",
+			ExchangeSegment: "NSE_EQ",
+		},
+		{
+			InstrumentToken: 3000000003045,
+			Broker:          "angelone",
+			Exchange:        "NSE",
+			Tradingsymbol:   "SBIN-EQ",
+			LotSize:         1,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      "3045",
+			ExchangeSegment: "NSE",
+		},
+		{
+			InstrumentToken: 3100000011111,
+			Broker:          "angelone",
+			Exchange:        "NFO",
+			Tradingsymbol:   "NIFTYFUT-SHARED",
+			LotSize:         50,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      "11111",
+			ExchangeSegment: "NFO",
+			Expiry:          &pastExp,
+		},
+		{
+			InstrumentToken: 3100000022222,
+			Broker:          "angelone",
+			Exchange:        "NFO",
+			Tradingsymbol:   "NIFTYFUT-SHARED",
+			LotSize:         75,
+			TickSize:        decimal.RequireFromString("0.05"),
+			SecurityID:      "22222",
+			ExchangeSegment: "NFO",
+			Expiry:          &futureExp,
+		},
+	}
+	if err := s.BatchInsertInstruments(ctx, seed); err != nil {
+		t.Fatalf("BatchInsertInstruments: %v", err)
+	}
+
+	// Positive: scoped hits correct broker & prefers active expiry
+	secID, exSeg, lot, err := s.InstrumentSecurityIDByBroker(ctx, "angel", "NSE", "SBIN-EQ")
+	if err != nil || secID != "3045" || exSeg != "NSE" || lot != 1 {
+		t.Errorf("angelone SBIN-EQ = (%q,%q,%d,%v), want (3045,NSE,1,nil)", secID, exSeg, lot, err)
+	}
+	secID, exSeg, lot, err = s.InstrumentSecurityIDByBroker(ctx, "dhan", "NSE", "SBIN")
+	if err != nil || secID != "3045" || exSeg != "NSE_EQ" || lot != 1 {
+		t.Errorf("dhan SBIN = (%q,%q,%d,%v), want (3045,NSE_EQ,1,nil)", secID, exSeg, lot, err)
+	}
+	secID, _, lot, err = s.InstrumentSecurityIDByBroker(ctx, "angelone", "NFO", "NIFTYFUT-SHARED")
+	if err != nil || secID != "22222" || lot != 75 {
+		t.Errorf("expected active expiry row (22222,75), got (%q,%d,%v)", secID, lot, err)
+	}
+
+	// Negative: angelone lookup for "SBIN" must NOT leak dhan's row
+	if _, _, _, err := s.InstrumentSecurityIDByBroker(ctx, "angelone", "NSE", "SBIN"); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("expected ErrNotFound for angelone SBIN, got %v", err)
+	}
+	if _, _, _, err := s.InstrumentSecurityIDByBroker(ctx, "dhan", "NSE", "SBIN-EQ"); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("expected ErrNotFound for dhan SBIN-EQ, got %v", err)
 	}
 }
 

@@ -159,3 +159,90 @@ func TestCanonical_ToAngelOneSymbolAndCrossBrokerCache(t *testing.T) {
 		t.Errorf("unexpected reverse lookup: %s:%s", revEx, revSym)
 	}
 }
+
+func TestSyncAngelOne_PartitionedTokensNoCrossSegmentCollision(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"token":"10099","symbol":"GODREJCP-EQ","name":"GODREJCP","expiry":"","strike":-1,"lotsize":"1","instrumenttype":"","exch_seg":"NSE","tick_size":"5.000000"},
+			{"token":"10099","symbol":"NIFTY03NOV2621000PE","name":"NIFTY","expiry":"03NOV2026","strike":"2100000","lotsize":"65","instrumenttype":"OPTIDX","exch_seg":"NFO","tick_size":"5.000000"},
+			{"token":"10099","symbol":"GODREJCP-EQ","name":"GODREJCP","expiry":"","strike":-1,"lotsize":"1","instrumenttype":"","exch_seg":"BSE","tick_size":"5.000000"},
+			{"token":"10099","symbol":"SENSEX03NOV2675000CE","name":"SENSEX","expiry":"03NOV2026","strike":"7500000","lotsize":"10","instrumenttype":"OPTIDX","exch_seg":"BFO","tick_size":"5.000000"},
+			{"token":"10099","symbol":"CRUDEOIL17NOV265000PE","name":"CRUDEOIL","expiry":"17NOV2026","strike":"500000","lotsize":"100","instrumenttype":"OPTFUT","exch_seg":"MCX","tick_size":"100.000000"},
+			{"token":"10099","symbol":"JPYINR27JAN55.75PE","name":"JPYINR","expiry":"27JAN2027","strike":"5575","lotsize":"1000","instrumenttype":"OPTCUR","exch_seg":"CDS","tick_size":"25.0000"},
+			{"token":"3045","symbol":"SBIN-EQ","name":"SBIN","expiry":"","strike":-1,"lotsize":"1","instrumenttype":"","exch_seg":"NSE","tick_size":"5.000000"},
+			{"token":"3045","symbol":"SBIN-BE","name":"SBIN","expiry":"","strike":-1,"lotsize":"1","instrumenttype":"","exch_seg":"NSE","tick_size":"5.000000"},
+			{"token":"0","symbol":"ZERO-EQ","name":"ZERO","expiry":"","strike":-1,"lotsize":"1","instrumenttype":"","exch_seg":"NSE","tick_size":"5.000000"},
+			{"token":"-5","symbol":"NEG-EQ","name":"NEG","expiry":"","strike":-1,"lotsize":"1","instrumenttype":"","exch_seg":"NSE","tick_size":"5.000000"},
+			{"token":"ABC","symbol":"ALPHA-EQ","name":"ALPHA","expiry":"","strike":-1,"lotsize":"1","instrumenttype":"","exch_seg":"NSE","tick_size":"5.000000"},
+			{"token":"100000000000","symbol":"OVERFLOW-EQ","name":"OVERFLOW","expiry":"","strike":-1,"lotsize":"1","instrumenttype":"","exch_seg":"NSE","tick_size":"5.000000"}
+		]`))
+	}))
+	defer srv.Close()
+
+	store := &mockSyncerStore{}
+	syncer := NewSyncer(store, nil)
+	syncer.SetAngelOneURL(srv.URL)
+
+	if err := syncer.SyncAngelOne(context.Background()); err != nil {
+		t.Fatalf("SyncAngelOne error = %v", err)
+	}
+	if len(store.insertedInstruments) != 12 {
+		t.Fatalf("expected all 12 retained instruments without collision drop, got %d", len(store.insertedInstruments))
+	}
+
+	seen := make(map[int64]string, len(store.insertedInstruments))
+	byKey := make(map[string]int64, len(store.insertedInstruments))
+	for _, ins := range store.insertedInstruments {
+		if ins.InstrumentToken < 3000000000000 || ins.InstrumentToken >= 4000000000000 {
+			t.Errorf("token %d for %s:%s outside AngelOne range [3e12, 4e12)", ins.InstrumentToken, ins.Exchange, ins.Tradingsymbol)
+		}
+		if prev, dup := seen[ins.InstrumentToken]; dup {
+			t.Errorf("duplicate InstrumentToken %d shared by %s and %s:%s", ins.InstrumentToken, prev, ins.Exchange, ins.Tradingsymbol)
+		}
+		key := ins.Exchange + ":" + ins.Tradingsymbol
+		seen[ins.InstrumentToken] = key
+		byKey[key] = ins.InstrumentToken
+	}
+
+	wantExact := map[string]int64{
+		"NSE:GODREJCP-EQ":           3000000010099,
+		"NFO:NIFTY03NOV2621000PE":   3100000010099,
+		"BSE:GODREJCP-EQ":           3200000010099,
+		"BFO:SENSEX03NOV2675000CE":  3300000010099,
+		"MCX:CRUDEOIL17NOV265000PE": 3400000010099,
+		"CDS:JPYINR27JAN55.75PE":    3500000010099,
+		"NSE:SBIN-EQ":               3000000003045,
+	}
+	for k, want := range wantExact {
+		if got := byKey[k]; got != want {
+			t.Errorf("token[%s] = %d, want %d", k, got, want)
+		}
+	}
+
+	for _, fbKey := range []string{"NSE:SBIN-BE", "NSE:ZERO-EQ", "NSE:NEG-EQ", "NSE:ALPHA-EQ", "NSE:OVERFLOW-EQ"} {
+		tok := byKey[fbKey]
+		if tok < 3800000000000 || tok >= 3900000000000 {
+			t.Errorf("fallback token[%s] = %d, want in [3800000000000, 3900000000000)", fbKey, tok)
+		}
+	}
+}
+
+func TestSyncAngelOne_ReplaceErrorSkipsVacuum(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"token":"3045","symbol":"SBIN-EQ","name":"SBIN","expiry":"","strike":-1,"lotsize":"1","instrumenttype":"","exch_seg":"NSE","tick_size":"5.000000"}]`))
+	}))
+	defer srv.Close()
+
+	store := &mockSyncerStore{insertError: context.DeadlineExceeded}
+	syncer := NewSyncer(store, nil)
+	syncer.SetAngelOneURL(srv.URL)
+
+	if err := syncer.SyncAngelOne(context.Background()); err == nil {
+		t.Fatal("expected error when store replace/insert fails")
+	}
+	if store.vacuumCalls != 0 {
+		t.Errorf("expected 0 vacuum calls on error, got %d", store.vacuumCalls)
+	}
+}

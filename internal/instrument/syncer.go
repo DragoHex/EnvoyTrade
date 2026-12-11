@@ -23,6 +23,7 @@ import (
 type SyncerStore interface {
 	PruneInstrumentsByBroker(ctx context.Context, broker string) (int64, error)
 	BatchInsertInstruments(ctx context.Context, instruments []domain.Instrument) error
+	ReplaceBrokerInstruments(ctx context.Context, broker string, instruments []domain.Instrument) (int64, error)
 	VacuumInstruments(ctx context.Context) error
 	InstrumentCountByBroker(ctx context.Context) (map[string]int64, error)
 }
@@ -148,6 +149,46 @@ func dhanSegmentBase(exSeg string) int64 {
 	default:
 		return 1700000000000
 	}
+}
+
+func angelOneSegmentBase(exSeg string) int64 {
+	switch exSeg {
+	case "NSE":
+		return 3000000000000
+	case "NFO":
+		return 3100000000000
+	case "BSE":
+		return 3200000000000
+	case "BFO":
+		return 3300000000000
+	case "MCX":
+		return 3400000000000
+	case "CDS":
+		return 3500000000000
+	default:
+		return 3600000000000
+	}
+}
+
+// assignPartitionedToken offsets secIDInt by segmentBase within a 1e11 bucket and falls
+// back to a unique sequence under fallbackBase when secIDInt is out of range or already seen.
+func assignPartitionedToken(segmentBase, secIDInt, fallbackBase int64, seenTokens map[int64]struct{}, fallbackSeq *int64) int64 {
+	var token int64
+	if secIDInt > 0 && secIDInt < 100000000000 {
+		token = segmentBase + secIDInt
+	}
+	if _, exists := seenTokens[token]; token == 0 || exists {
+		for {
+			*fallbackSeq++
+			candidate := fallbackBase + *fallbackSeq
+			if _, used := seenTokens[candidate]; !used {
+				token = candidate
+				break
+			}
+		}
+	}
+	seenTokens[token] = struct{}{}
+	return token
 }
 
 // isDhanEquity reports whether a Dhan scrip record is a cash equity or index instrument.
@@ -529,6 +570,8 @@ func (s *Syncer) SyncAngelOne(ctx context.Context) error {
 	}
 
 	instruments := make([]domain.Instrument, 0, len(rawInsts)/2)
+	seenTokens := make(map[int64]struct{}, len(rawInsts)/2)
+	var fallbackSeq int64
 	paiseDivisor := decimal.NewFromInt(100)
 
 	for _, inst := range rawInsts {
@@ -540,10 +583,9 @@ func (s *Syncer) SyncAngelOne(ctx context.Context) error {
 		}
 
 		secIDInt, _ := strconv.ParseInt(tok, 10, 64)
-		token := 3000000000000 + secIDInt
-		if token <= 3000000000000 {
-			token = 3000000000000 + int64(len(instruments)+1)
-		}
+		// Partition AngelOne tokens by exchange segment within [3e12, 4e12) so identical
+		// numeric tokens across segments (e.g. NSE vs CDS) never overwrite each other.
+		token := assignPartitionedToken(angelOneSegmentBase(exSeg), secIDInt, 3800000000000, seenTokens, &fallbackSeq)
 
 		lot := int(inst.ParsedLotSize())
 		if lot <= 0 {
@@ -577,22 +619,11 @@ func (s *Syncer) SyncAngelOne(ctx context.Context) error {
 		return errors.New("angelone returned 0 retained instruments, skipping replacement")
 	}
 
-	pruned, err := s.store.PruneInstrumentsByBroker(ctx, "angelone")
+	pruned, err := s.store.ReplaceBrokerInstruments(ctx, "angelone", instruments)
 	if err != nil {
-		return fmt.Errorf("prune angelone instruments: %w", err)
+		return fmt.Errorf("replace angelone instruments: %w", err)
 	}
 	s.log().Info("angelone instruments pruned", "pruned", pruned)
-
-	const chunkSize = 5000
-	for i := 0; i < len(instruments); i += chunkSize {
-		end := i + chunkSize
-		if end > len(instruments) {
-			end = len(instruments)
-		}
-		if err := s.store.BatchInsertInstruments(ctx, instruments[i:end]); err != nil {
-			return fmt.Errorf("batch insert angelone instruments chunk [%d:%d]: %w", i, end, err)
-		}
-	}
 
 	if err := s.store.VacuumInstruments(ctx); err != nil {
 		s.log().Warn("vacuum instruments after angelone sync failed", "error", err)

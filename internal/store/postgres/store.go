@@ -1000,7 +1000,8 @@ func (s *Store) PruneInstrumentsByBroker(ctx context.Context, broker string) (in
 	return s.queries.PruneInstrumentsByBroker(ctx, broker)
 }
 
-// ActiveFOInstrumentsForCache loads up to 10,000 F&O contracts for the current month and next 3 weeks.
+// ActiveFOInstrumentsForCache loads up to 4,000 F&O contracts per broker for the current month and next 3 weeks,
+// prioritizing liquid index contracts so no single broker starves others inside the 20,000-entry cache budget.
 func (s *Store) ActiveFOInstrumentsForCache(ctx context.Context) ([]domain.Instrument, error) {
 	rows, err := s.queries.ActiveFOInstrumentsForCache(ctx)
 	if err != nil {
@@ -1113,8 +1114,47 @@ func (s *Store) BrokerScripDetails(ctx context.Context) (map[string]domain.Broke
 	return details, nil
 }
 
+type pgExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+// ReplaceBrokerInstruments atomically prunes all instruments for broker and inserts
+// the replacement slice in chunks within a single database transaction.
+func (s *Store) ReplaceBrokerInstruments(ctx context.Context, broker string, instruments []domain.Instrument) (int64, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin replace %s instruments tx: %w", broker, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	pruned, err := s.queries.WithTx(tx).PruneInstrumentsByBroker(ctx, broker)
+	if err != nil {
+		return 0, fmt.Errorf("prune %s instruments: %w", broker, err)
+	}
+
+	const chunkSize = 5000
+	for i := 0; i < len(instruments); i += chunkSize {
+		end := i + chunkSize
+		if end > len(instruments) {
+			end = len(instruments)
+		}
+		if err := execBatchInsertInstruments(ctx, tx, instruments[i:end]); err != nil {
+			return 0, fmt.Errorf("batch insert %s instruments chunk [%d:%d]: %w", broker, i, end, err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit replace %s instruments tx: %w", broker, err)
+	}
+	return pruned, nil
+}
+
 // BatchInsertInstruments inserts a slice of instruments in a single bulk UNNEST statement.
 func (s *Store) BatchInsertInstruments(ctx context.Context, instruments []domain.Instrument) error {
+	return execBatchInsertInstruments(ctx, s.pool, instruments)
+}
+
+func execBatchInsertInstruments(ctx context.Context, exec pgExecer, instruments []domain.Instrument) error {
 	if len(instruments) == 0 {
 		return nil
 	}
@@ -1187,7 +1227,7 @@ func (s *Store) BatchInsertInstruments(ctx context.Context, instruments []domain
 			refreshed_at = now();
 	`
 
-	_, err := s.pool.Exec(ctx, query, tokens, brokers, exchanges, symbols, lots, ticks, segments, secIDs, exSegs, expiries)
+	_, err := exec.Exec(ctx, query, tokens, brokers, exchanges, symbols, lots, ticks, segments, secIDs, exSegs, expiries)
 	return err
 }
 
@@ -1234,6 +1274,32 @@ LIMIT 1;`
 		return decimal.Zero, domain.ErrNotFound
 	}
 	return tickSize, err
+}
+
+// InstrumentSecurityIDByBroker resolves native (security_id, exchange_segment, lot_size)
+// strictly within the specified broker so shared symbols never leak across brokers.
+func (s *Store) InstrumentSecurityIDByBroker(ctx context.Context, broker, exchange, tradingsymbol string) (string, string, int, error) {
+	b := strings.ToLower(strings.TrimSpace(broker))
+	switch b {
+	case "angel":
+		b = "angelone"
+	case "kotak":
+		b = "kotakneo"
+	case "zerodha":
+		b = "kite"
+	}
+	row, err := s.queries.InstrumentSecurityIDByBroker(ctx, sqlcgen.InstrumentSecurityIDByBrokerParams{
+		Broker:        b,
+		Exchange:      exchange,
+		Tradingsymbol: tradingsymbol,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", 0, domain.ErrNotFound
+	}
+	if err != nil {
+		return "", "", 0, fmt.Errorf("instrument security id by broker (%s %s:%s): %w", b, exchange, tradingsymbol, err)
+	}
+	return row.SecurityID, row.ExchangeSegment, int(row.LotSize), nil
 }
 
 // InstrumentSecurityID resolves native (security_id, exchange_segment, lot_size) for an
