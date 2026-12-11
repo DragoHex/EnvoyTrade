@@ -71,6 +71,7 @@ type Querier interface {
 	InsertMasterFill(ctx context.Context, arg InsertMasterFillParams) (int64, error)
 	InstrumentLotSize(ctx context.Context, arg InstrumentLotSizeParams) (int32, error)
 	InstrumentSecurityID(ctx context.Context, arg InstrumentSecurityIDParams) (InstrumentSecurityIDRow, error)
+	InstrumentSecurityIDByBroker(ctx context.Context, arg InstrumentSecurityIDByBrokerParams) (InstrumentSecurityIDByBrokerRow, error)
 	LatestMasterFill(ctx context.Context, masterID uuid.UUID) (LatestMasterFillRow, error)
 	ListAccountHoldings(ctx context.Context, accountID uuid.UUID) ([]AccountHolding, error)
 	ListAccountHoldingsPaginated(ctx context.Context, arg ListAccountHoldingsPaginatedParams) ([]AccountHolding, error)

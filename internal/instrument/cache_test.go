@@ -22,6 +22,11 @@ type mockStore struct {
 		exSeg string
 		lot   int
 	}
+	brokerSecIDs map[string]struct {
+		secID string
+		exSeg string
+		lot   int
+	}
 	lookupCalls  int
 	tickCalls    int
 	secIDCalls   int
@@ -63,6 +68,29 @@ func (m *mockStore) InstrumentSecurityID(ctx context.Context, exchange, tradings
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.secIDCalls++
+	targetKey := strings.ToUpper(exchange) + ":" + strings.ToUpper(tradingsymbol)
+	for k, entry := range m.secIDs {
+		if strings.ToUpper(k) == targetKey {
+			return entry.secID, entry.exSeg, entry.lot, nil
+		}
+	}
+	return "", "", 0, domain.ErrNotFound
+}
+
+func (m *mockStore) InstrumentSecurityIDByBroker(ctx context.Context, broker, exchange, tradingsymbol string) (string, string, int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.secIDCalls++
+	if m.brokerSecIDs != nil {
+		targetKey := strings.ToLower(strings.TrimSpace(broker)) + ":" + strings.ToUpper(strings.TrimSpace(exchange)) + ":" + strings.ToUpper(strings.TrimSpace(tradingsymbol))
+		for k, entry := range m.brokerSecIDs {
+			parts := strings.SplitN(k, ":", 2)
+			if len(parts) == 2 && strings.ToLower(strings.TrimSpace(parts[0]))+":"+strings.ToUpper(strings.TrimSpace(parts[1])) == targetKey {
+				return entry.secID, entry.exSeg, entry.lot, nil
+			}
+		}
+		return "", "", 0, domain.ErrNotFound
+	}
 	targetKey := strings.ToUpper(exchange) + ":" + strings.ToUpper(tradingsymbol)
 	for k, entry := range m.secIDs {
 		if strings.ToUpper(k) == targetKey {
@@ -870,6 +898,130 @@ func TestCache_DhanCrossSegmentSameSecurityID_NoRegression(t *testing.T) {
 	}
 	if seg != "NFO" || lot != 4875 || sym != "IOC26DEC140PE" {
 		t.Errorf("got (%q, %d, %q), want (NFO, 4875, IOC26DEC140PE)", seg, lot, sym)
+	}
+}
+
+func TestCache_DefaultCapacity20K(t *testing.T) {
+	c := NewCache(0, nil, nil)
+	if c.Capacity() != 20000 {
+		t.Errorf("default Capacity() = %d, want 20000", c.Capacity())
+	}
+}
+
+func TestCache_ResolveForBroker_CacheMiss_BrokerScopedAndAllBrokers(t *testing.T) {
+	store := &mockStore{
+		brokerSecIDs: map[string]struct {
+			secID string
+			exSeg string
+			lot   int
+		}{
+			"dhan:NSE:SBIN":        {secID: "3045", exSeg: "NSE_EQ", lot: 1},
+			"angelone:NSE:SBIN-EQ": {secID: "3045", exSeg: "NSE", lot: 1},
+		},
+		lotSizes: map[string]int{
+			"NSE:SBIN":    1,
+			"NSE:SBIN-EQ": 1,
+		},
+	}
+
+	cache := NewCache(20000, store, nil)
+
+	// Dhan/Kite master -> AngelOne follower must translate to SBIN-EQ (must NOT return Dhan's "SBIN")
+	seg, secID, lot, sym, err := cache.ResolveForBroker("angelone", "NSE", "SBIN")
+	if err != nil {
+		t.Fatalf("dhan->angelone SBIN failed: %v", err)
+	}
+	if seg != "NSE" || secID != "3045" || lot != 1 || sym != "SBIN-EQ" {
+		t.Errorf("dhan->angelone got (%q,%q,%d,%q), want (NSE,3045,1,SBIN-EQ)", seg, secID, lot, sym)
+	}
+
+	// AngelOne/Kotak master -> Dhan follower must translate to SBIN + NSE_EQ (must NOT return AngelOne's "NSE" + "SBIN-EQ")
+	seg, secID, lot, sym, err = cache.ResolveForBroker("dhan", "NSE", "SBIN-EQ")
+	if err != nil {
+		t.Fatalf("angelone->dhan SBIN-EQ failed: %v", err)
+	}
+	if seg != "NSE_EQ" || secID != "3045" || lot != 1 || sym != "SBIN" {
+		t.Errorf("angelone->dhan got (%q,%q,%d,%q), want (NSE_EQ,3045,1,SBIN)", seg, secID, lot, sym)
+	}
+
+	// AngelOne master -> Kite follower
+	seg, _, lot, sym, err = cache.ResolveForBroker("kite", "NSE", "SBIN-EQ")
+	if err != nil {
+		t.Fatalf("angelone->kite SBIN-EQ failed: %v", err)
+	}
+	if seg != "NSE" || lot != 1 || sym != "SBIN" {
+		t.Errorf("angelone->kite got (%q,%d,%q), want (NSE,1,SBIN)", seg, lot, sym)
+	}
+
+	// Dhan master -> Kotak follower
+	seg, _, lot, sym, err = cache.ResolveForBroker("kotak", "NSE", "SBIN")
+	if err != nil {
+		t.Fatalf("dhan->kotak SBIN failed: %v", err)
+	}
+	if seg != "nse_cm" || lot != 1 || sym != "SBIN-EQ" {
+		t.Errorf("dhan->kotak got (%q,%d,%q), want (nse_cm,1,SBIN-EQ)", seg, lot, sym)
+	}
+
+	// Negative: unknown equity not present for angelone in DB must return error, not leak dhan
+	if _, _, _, _, err := cache.ResolveForBroker("angelone", "NSE", "ONLYDHAN"); err == nil {
+		t.Error("expected error when ONLYDHAN is missing from angelone DB")
+	}
+}
+
+func TestCache_ResolveForBroker_CacheHit_AllBrokersZeroDB(t *testing.T) {
+	exp := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	store := &mockStore{
+		activeFO: []domain.Instrument{
+			{Broker: "kite", Exchange: "NFO", Tradingsymbol: "NIFTY26D1724000CE", LotSize: 75, ExchangeSegment: "NFO", Expiry: &exp},
+			{Broker: "dhan", Exchange: "NFO", Tradingsymbol: "NIFTY-17Dec2026-24000-CE", LotSize: 75, SecurityID: "41001", ExchangeSegment: "NSE_FNO", Expiry: &exp},
+			{Broker: "kotakneo", Exchange: "NFO", Tradingsymbol: "NIFTY26D1724000CE", LotSize: 75, ExchangeSegment: "nse_fo", Expiry: &exp},
+			{Broker: "angelone", Exchange: "NFO", Tradingsymbol: "NIFTY17DEC2624000CE", LotSize: 75, SecurityID: "51001", ExchangeSegment: "NFO", Expiry: &exp},
+		},
+	}
+
+	cache := NewCache(20000, store, nil)
+	if err := cache.AutoLoadActiveFO(context.Background()); err != nil {
+		t.Fatalf("AutoLoadActiveFO: %v", err)
+	}
+
+	// Every cross-broker pair resolves from RAM with zero DB calls
+	type check struct {
+		target, ex, inSym, wantSeg, wantSecID, wantSym string
+	}
+	checks := []check{
+		{"angelone", "NFO", "NIFTY26D1724000CE", "NFO", "51001", "NIFTY17DEC2624000CE"},
+		{"dhan", "NFO", "NIFTY26D1724000CE", "NSE_FNO", "41001", "NIFTY-17Dec2026-24000-CE"},
+		{"kotak", "NFO", "NIFTY17DEC2624000CE", "nse_fo", "", "NIFTY26D1724000CE"},
+		{"kite", "NFO", "NIFTY17DEC2624000CE", "NFO", "", "NIFTY26D1724000CE"},
+	}
+	for _, tc := range checks {
+		seg, secID, lot, sym, err := cache.ResolveForBroker(tc.target, tc.ex, tc.inSym)
+		if err != nil {
+			t.Fatalf("%s(%s:%s) err = %v", tc.target, tc.ex, tc.inSym, err)
+		}
+		if seg != tc.wantSeg || secID != tc.wantSecID || lot != 75 || sym != tc.wantSym {
+			t.Errorf("%s(%s:%s) = (%q,%q,%d,%q), want (%q,%q,75,%q)", tc.target, tc.ex, tc.inSym, seg, secID, lot, sym, tc.wantSeg, tc.wantSecID, tc.wantSym)
+		}
+	}
+	if store.secIDCalls != 0 || store.lookupCalls != 0 {
+		t.Errorf("expected 0 DB calls on cache hit, got secID=%d lot=%d", store.secIDCalls, store.lookupCalls)
+	}
+}
+
+func TestCache_DerivativeAlias_NoCrossBrokerPoisoning(t *testing.T) {
+	cache := NewCache(20000, nil, nil)
+	cache.mu.Lock()
+	cache.entries["NSE:SHAREDSYM"] = Info{
+		Broker:          "dhan",
+		LotSize:         50,
+		SecurityID:      "99999",
+		ExchangeSegment: "NSE_FNO",
+		Tradingsymbol:   "SHAREDSYM",
+	}
+	cache.mu.Unlock()
+
+	if seg, secID, _, _, err := cache.ResolveForBroker("angelone", "NFO", "SHAREDSYM"); err == nil {
+		t.Errorf("expected error for cross-broker derivative alias, got seg=%q secID=%q", seg, secID)
 	}
 }
 

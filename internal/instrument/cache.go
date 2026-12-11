@@ -25,6 +25,10 @@ type tickSizeStore interface {
 	InstrumentTickSize(ctx context.Context, exchange, tradingsymbol string) (decimal.Decimal, error)
 }
 
+type securityIDByBrokerStore interface {
+	InstrumentSecurityIDByBroker(ctx context.Context, broker, exchange, tradingsymbol string) (string, string, int, error)
+}
+
 // Info holds the cached metadata for a single instrument.
 type Info struct {
 	LotSize         int
@@ -50,7 +54,7 @@ type Cache struct {
 // NewCache constructs a Cache with pre-allocated map capacity.
 func NewCache(capacity int, store Store, logger *slog.Logger) *Cache {
 	if capacity <= 0 {
-		capacity = 10000
+		capacity = 20000
 	}
 	return &Cache{
 		capacity:     capacity,
@@ -112,7 +116,7 @@ func (c *Cache) AutoLoadActiveFO(ctx context.Context) error {
 
 		// Register canonical cross-broker index
 		if contract, err := ParseCanonicalContract(inst.Exchange, inst.Tradingsymbol); err == nil {
-			brokerTag := strings.ToLower(strings.TrimSpace(inst.Broker))
+			brokerTag := canonicalDBBroker(inst.Broker)
 			for _, k := range contract.LookupKeys() {
 				bKey := k + ":" + brokerTag
 				if existing, exists := c.canonicalMap[bKey]; !exists {
@@ -427,16 +431,61 @@ func (c *Cache) enrichContractDay(contract *CanonicalContract) {
 	}
 }
 
-// ResolveForBroker maps an incoming (exchange, tradingsymbol) from any master broker
+func canonicalDBBroker(tb string) string {
+	switch strings.ToLower(strings.TrimSpace(tb)) {
+	case "angel", "angelone":
+		return "angelone"
+	case "kotak", "kotakneo":
+		return "kotakneo"
+	case "zerodha", "kite":
+		return "kite"
+	default:
+		return strings.ToLower(strings.TrimSpace(tb))
+	}
+}
+
+func (c *Cache) lookupSecurityIDForBroker(ctx context.Context, targetBroker, exchange, sym string) (string, string, int, error) {
+	dbBroker := canonicalDBBroker(targetBroker)
+	if dbBroker != "" {
+		if bs, ok := c.store.(securityIDByBrokerStore); ok {
+			return bs.InstrumentSecurityIDByBroker(ctx, dbBroker, exchange, sym)
+		}
+	}
+	return c.store.InstrumentSecurityID(ctx, exchange, sym)
+}
+
+func (c *Cache) lookupAliasForBrokerLocked(ex, sym, tb string) (Info, bool) {
+	var aliasKey string
+	switch ex {
+	case "NFO":
+		aliasKey = "NSE:" + sym
+	case "NSE":
+		aliasKey = "NFO:" + sym
+	case "BFO":
+		aliasKey = "BSE:" + sym
+	case "BSE":
+		aliasKey = "BFO:" + sym
+	default:
+		return Info{}, false
+	}
+	info, ok := c.entries[aliasKey]
+	if !ok {
+		return Info{}, false
+	}
+	if tb != "" && canonicalDBBroker(info.Broker) != canonicalDBBroker(tb) {
+		return Info{}, false
+	}
+	if !isUsableForBroker(tb, info) {
+		return Info{}, false
+	}
+	return info, true
+}
 // into the target broker's native parameters (ExchangeSegment, SecurityID, LotSize, TargetTradingsymbol).
 func (c *Cache) ResolveForBroker(targetBroker, exchange, tradingsymbol string) (string, string, int, string, error) {
 	ex := strings.ToUpper(strings.TrimSpace(exchange))
 	rawSym := strings.TrimSpace(tradingsymbol)
 	sym := strings.ToUpper(rawSym)
-	tb := strings.ToLower(strings.TrimSpace(targetBroker))
-	if tb == "angel" {
-		tb = "angelone"
-	}
+	tb := canonicalDBBroker(targetBroker)
 
 	if ex == "" || sym == "" {
 		return "", "", 0, "", fmt.Errorf("%w: empty exchange or symbol", domain.ErrNotFound)
@@ -447,7 +496,7 @@ func (c *Cache) ResolveForBroker(targetBroker, exchange, tradingsymbol string) (
 	// 1. Direct in-memory check
 	c.mu.RLock()
 	info, ok := c.entries[key]
-	if ok && (tb == "" || strings.ToLower(info.Broker) == tb) && isUsableForBroker(tb, info) {
+	if ok && (tb == "" || canonicalDBBroker(info.Broker) == tb) && isUsableForBroker(tb, info) {
 		c.mu.RUnlock()
 		exSeg := info.ExchangeSegment
 		if exSeg == "" {
@@ -479,33 +528,16 @@ func (c *Cache) ResolveForBroker(targetBroker, exchange, tradingsymbol string) (
 	}
 
 	// Secondary check for derivative aliases (e.g. NFO vs NSE, BFO vs BSE)
-	if ex == "NFO" {
-		if info, ok := c.entries["NSE:"+sym]; ok && isUsableForBroker(tb, info) {
-			c.mu.RUnlock()
-			return info.ExchangeSegment, info.SecurityID, info.LotSize, info.Tradingsymbol, nil
-		}
-	} else if ex == "NSE" {
-		if info, ok := c.entries["NFO:"+sym]; ok && isUsableForBroker(tb, info) {
-			c.mu.RUnlock()
-			return info.ExchangeSegment, info.SecurityID, info.LotSize, info.Tradingsymbol, nil
-		}
-	} else if ex == "BFO" {
-		if info, ok := c.entries["BSE:"+sym]; ok && isUsableForBroker(tb, info) {
-			c.mu.RUnlock()
-			return info.ExchangeSegment, info.SecurityID, info.LotSize, info.Tradingsymbol, nil
-		}
-	} else if ex == "BSE" {
-		if info, ok := c.entries["BFO:"+sym]; ok && isUsableForBroker(tb, info) {
-			c.mu.RUnlock()
-			return info.ExchangeSegment, info.SecurityID, info.LotSize, info.Tradingsymbol, nil
-		}
+	if info, ok := c.lookupAliasForBrokerLocked(ex, sym, tb); ok {
+		c.mu.RUnlock()
+		return info.ExchangeSegment, info.SecurityID, info.LotSize, info.Tradingsymbol, nil
 	}
 	c.mu.RUnlock()
 
 	// 3. Fall back to store if available
 	if c.store != nil {
-		// Try direct query
-		secID, exSeg, lot, err := c.store.InstrumentSecurityID(context.Background(), ex, rawSym)
+		// Try direct query (broker-scoped when supported)
+		secID, exSeg, lot, err := c.lookupSecurityIDForBroker(context.Background(), tb, ex, rawSym)
 		if err == nil && secID != "" && isUsableForBroker(tb, Info{SecurityID: secID, Tradingsymbol: rawSym}) {
 			c.mu.Lock()
 			if len(c.entries) < c.capacity {
@@ -600,7 +632,7 @@ func (c *Cache) ResolveForBroker(targetBroker, exchange, tradingsymbol string) (
 				}
 
 				if tb == "dhan" || tb == "angelone" {
-					secID, exSeg, lot, err := c.store.InstrumentSecurityID(context.Background(), ex, altSym)
+					secID, exSeg, lot, err := c.lookupSecurityIDForBroker(context.Background(), tb, ex, altSym)
 					if err == nil && secID != "" {
 						if exSeg == "" {
 							exSeg = defaultSegmentForBroker(tb, ex)
