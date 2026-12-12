@@ -90,6 +90,7 @@ export function ThemedSelect<T extends string = string>(props: ThemedSelectProps
   })
 
   let selectRef: HTMLSelectElement | undefined
+  let triggerRef: HTMLDivElement | undefined
 
   createEffect(() => {
     // Keep native select value in sync when options or value update dynamically
@@ -125,6 +126,15 @@ export function ThemedSelect<T extends string = string>(props: ThemedSelectProps
         disabled={props.disabled}
         required={props.required}
         tabIndex={-1}
+        on:mousedown={(e) => {
+          e.preventDefault()
+          e.stopPropagation()
+        }}
+        on:click={(e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          triggerRef?.focus()
+        }}
         onChange={(e) => {
           props.onChange(e.currentTarget.value as T)
         }}
@@ -150,6 +160,7 @@ export function ThemedSelect<T extends string = string>(props: ThemedSelectProps
 
       {/* Custom styled trigger button */}
       <div
+        ref={triggerRef}
         role="button"
         aria-haspopup="listbox"
         aria-expanded={isOpen()}

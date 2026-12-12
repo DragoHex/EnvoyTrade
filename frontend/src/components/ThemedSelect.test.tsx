@@ -177,4 +177,24 @@ describe('ThemedSelect Component', () => {
     expect(screen.getByRole('listbox')).toBeInTheDocument()
     expect(container).toHaveStyle({ 'z-index': '1000' })
   })
+
+  it('prevents native select activation when clicking an associated label', async () => {
+    render(() => (
+      <label for="broker-select">
+        Broker
+        <ThemedSelect id="broker-select" aria-label="Broker" value="opt1" options={options} onChange={vi.fn()} />
+      </label>
+    ))
+
+    const nativeSelect = document.getElementById('broker-select') as HTMLSelectElement
+    const trigger = screen.getByRole('button', { name: /Option One/ })
+    let clickPrevented = false
+    nativeSelect.addEventListener('click', (e) => {
+      clickPrevented = e.defaultPrevented
+    })
+
+    await userEvent.click(screen.getByText('Broker'))
+    expect(clickPrevented).toBe(true)
+    expect(document.activeElement).toBe(trigger)
+  })
 })
