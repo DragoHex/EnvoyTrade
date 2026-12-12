@@ -18,6 +18,7 @@ type Querier interface {
 	AccountRole(ctx context.Context, id uuid.UUID) (string, error)
 	Accounts(ctx context.Context, arg AccountsParams) ([]AccountsRow, error)
 	ActiveFOInstrumentsForCache(ctx context.Context) ([]ActiveFOInstrumentsForCacheRow, error)
+	ActiveMastersByBroker(ctx context.Context, broker string) ([]uuid.UUID, error)
 	AppendOrderEvent(ctx context.Context, arg AppendOrderEventParams) error
 	AvailableProxyIPs(ctx context.Context, arg AvailableProxyIPsParams) ([]AvailableProxyIPsRow, error)
 	ClearAccountHoldings(ctx context.Context, accountID uuid.UUID) error
@@ -50,6 +51,8 @@ type Querier interface {
 	DeleteOtherSessions(ctx context.Context, arg DeleteOtherSessionsParams) (int64, error)
 	DeleteSession(ctx context.Context, tokenHash string) (int64, error)
 	EnabledFollowLinks(ctx context.Context, masterID uuid.UUID) ([]EnabledFollowLinksRow, error)
+	FollowerAccountByBrokerOrderID(ctx context.Context, brokerOrderID *string) (uuid.UUID, error)
+	FollowerAccountByTag(ctx context.Context, idempotencyTag string) (uuid.UUID, error)
 	FollowerOrderTerminalExists(ctx context.Context, arg FollowerOrderTerminalExistsParams) (bool, error)
 	FollowerOrdersByMasterFill(ctx context.Context, masterFillID *int64) ([]FollowerOrdersByMasterFillRow, error)
 	GetAccountMargins(ctx context.Context, accountID uuid.UUID) (GetAccountMarginsRow, error)

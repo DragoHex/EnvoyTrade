@@ -27,6 +27,9 @@ import (
 //go:embed migrations/0001_init.sql
 var initSchema string
 
+//go:embed migrations/0002_follower_orders_broker_order_id_idx.sql
+var followerOrdersBrokerOrderIDIdxSchema string
+
 const uniqueViolation = "23505"
 const foreignKeyViolation = "23503"
 
@@ -86,6 +89,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 	`
 	if _, err := s.pool.Exec(ctx, alterStatements); err != nil {
 		return fmt.Errorf("migrate instruments columns: %w", err)
+	}
+
+	if _, err := s.pool.Exec(ctx, followerOrdersBrokerOrderIDIdxSchema); err != nil {
+		return fmt.Errorf("0002_follower_orders_broker_order_id_idx: %w", err)
 	}
 
 	return nil
@@ -287,6 +294,45 @@ func (s *Store) AccountByBrokerAndUserID(ctx context.Context, brokerName, broker
 		return uuid.UUID{}, "", "", fmt.Errorf("lookup account by broker and user id: %w", err)
 	}
 	return id, role, apiSecret, nil
+}
+
+// SingleActiveMasterByBroker returns the active master account ID if there is
+// exactly one active master for the given broker, or domain.ErrNotFound when
+// zero or multiple active masters exist.
+func (s *Store) SingleActiveMasterByBroker(ctx context.Context, brokerName string) (uuid.UUID, error) {
+	ids, err := s.queries.ActiveMastersByBroker(ctx, brokerName)
+	if err != nil {
+		return uuid.UUID{}, fmt.Errorf("lookup active masters for broker %s: %w", brokerName, err)
+	}
+	if len(ids) != 1 {
+		return uuid.UUID{}, domain.ErrNotFound
+	}
+	return ids[0], nil
+}
+
+// FollowerAccountByOrderOrTag resolves follower_id from follower_orders using
+// indexed lookups on idempotency_tag first, then broker_order_id.
+func (s *Store) FollowerAccountByOrderOrTag(ctx context.Context, brokerOrderID, tag string) (uuid.UUID, error) {
+	if tag != "" {
+		id, err := s.queries.FollowerAccountByTag(ctx, tag)
+		if err == nil {
+			return id, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return uuid.UUID{}, fmt.Errorf("lookup follower account by tag: %w", err)
+		}
+	}
+	if brokerOrderID != "" {
+		bID := brokerOrderID
+		id, err := s.queries.FollowerAccountByBrokerOrderID(ctx, &bID)
+		if err == nil {
+			return id, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return uuid.UUID{}, fmt.Errorf("lookup follower account by broker order id: %w", err)
+		}
+	}
+	return uuid.UUID{}, domain.ErrNotFound
 }
 
 // CreateFollowLink is a fixture helper for tests and, later, onboarding

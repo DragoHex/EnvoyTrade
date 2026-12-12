@@ -751,3 +751,32 @@ func (q *Queries) UpdateFollowerOrderStatus(ctx context.Context, arg UpdateFollo
 	err := row.Scan(&id)
 	return id, err
 }
+
+const followerAccountByTag = `-- name: FollowerAccountByTag :one
+SELECT follower_id
+FROM follower_orders
+WHERE idempotency_tag = $1
+LIMIT 1
+`
+
+func (q *Queries) FollowerAccountByTag(ctx context.Context, idempotencyTag string) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, followerAccountByTag, idempotencyTag)
+	var follower_id uuid.UUID
+	err := row.Scan(&follower_id)
+	return follower_id, err
+}
+
+const followerAccountByBrokerOrderID = `-- name: FollowerAccountByBrokerOrderID :one
+SELECT follower_id
+FROM follower_orders
+WHERE broker_order_id = $1
+ORDER BY created_at DESC
+LIMIT 1
+`
+
+func (q *Queries) FollowerAccountByBrokerOrderID(ctx context.Context, brokerOrderID *string) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, followerAccountByBrokerOrderID, brokerOrderID)
+	var follower_id uuid.UUID
+	err := row.Scan(&follower_id)
+	return follower_id, err
+}

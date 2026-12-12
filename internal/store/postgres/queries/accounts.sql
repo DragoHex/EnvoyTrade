@@ -8,6 +8,13 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);
 -- name: AccountByBrokerUserID :one
 SELECT id, role, api_secret FROM accounts WHERE broker_user_id = $1 AND deleted_at IS NULL;
 
+-- name: ActiveMastersByBroker :many
+SELECT id
+FROM accounts
+WHERE LOWER(broker) = LOWER($1) AND role = 'master' AND active = true AND deleted_at IS NULL
+ORDER BY created_at ASC
+LIMIT 2;
+
 -- name: SetAccountRoleAndIP :execrows
 UPDATE accounts
 SET role = $2::account_role,

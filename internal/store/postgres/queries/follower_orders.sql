@@ -22,6 +22,19 @@ SET broker_order_id = $2, terminal_status = $3, filled_qty = $4, average_price =
 WHERE follower_id = $1 AND idempotency_tag = $6
 RETURNING id;
 
+-- name: FollowerAccountByTag :one
+SELECT follower_id
+FROM follower_orders
+WHERE idempotency_tag = $1
+LIMIT 1;
+
+-- name: FollowerAccountByBrokerOrderID :one
+SELECT follower_id
+FROM follower_orders
+WHERE broker_order_id = $1
+ORDER BY created_at DESC
+LIMIT 1;
+
 -- name: GetFollowerOrder :one
 SELECT id, master_fill_id, follower_id, idempotency_tag, intended_qty, lot_size, sizing_reason,
        placed_qty, broker_order_id, terminal_status, filled_qty, average_price, attempt_count,

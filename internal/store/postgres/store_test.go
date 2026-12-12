@@ -2781,5 +2781,102 @@ func TestInstrumentSymbolBySecurityIDByBroker_IsolationAndExpiry(t *testing.T) {
 	}
 }
 
+func TestFollowerAccountByOrderOrTag(t *testing.T) {
+	s, pool := newTestStoreWithPool(t)
+	ctx := context.Background()
+
+	masterID := seedAccount(t, s, "master")
+	followerID := seedAccount(t, s, "follower")
+	fillID, err := s.InsertMasterFill(ctx, domain.MasterFill{
+		MasterID: masterID, BrokerOrderID: "M-ORD-FO-1", Exchange: "NSE", Tradingsymbol: "SBIN-EQ",
+		InstrumentToken: 1, TransactionType: "BUY", Product: "CNC", OrderType: "MARKET",
+		FilledQuantity: 10, AveragePrice: decimal.NewFromInt(500), Status: "COMPLETE",
+		OrderTimestamp: time.Now(), RawPayload: []byte(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("InsertMasterFill: %v", err)
+	}
+
+	tag := domain.IdempotencyTag(fillID, followerID)
+	orderID, err := s.InsertFollowerOrder(ctx, domain.FollowerOrder{
+		MasterFillID:   fillID,
+		FollowerID:     followerID,
+		IdempotencyTag: tag,
+		IntendedQty:    10,
+		LotSize:        1,
+		SizingReason:   domain.ReasonOK,
+	})
+	if err != nil {
+		t.Fatalf("InsertFollowerOrder: %v", err)
+	}
+
+	// Positive: Match by idempotency_tag before broker_order_id is written
+	gotID, err := s.FollowerAccountByOrderOrTag(ctx, "", tag)
+	if err != nil || gotID != followerID {
+		t.Fatalf("match by tag = (%v, %v), want (%v, nil)", gotID, err, followerID)
+	}
+
+	// Record broker_order_id and verify match by broker_order_id alone
+	if err := s.UpdateFollowerOrderPlaced(ctx, orderID, "AO-BRK-777", 10); err != nil {
+		t.Fatalf("UpdateFollowerOrderPlaced: %v", err)
+	}
+	gotID, err = s.FollowerAccountByOrderOrTag(ctx, "AO-BRK-777", "")
+	if err != nil || gotID != followerID {
+		t.Fatalf("match by broker_order_id = (%v, %v), want (%v, nil)", gotID, err, followerID)
+	}
+
+	// Negative: unknown and empty inputs return domain.ErrNotFound
+	if _, err := s.FollowerAccountByOrderOrTag(ctx, "UNKNOWN-ORD", "UNKNOWN-TAG"); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("unknown = %v, want ErrNotFound", err)
+	}
+	if _, err := s.FollowerAccountByOrderOrTag(ctx, "", ""); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("empty = %v, want ErrNotFound", err)
+	}
+
+	// Verify 0002_follower_orders_broker_order_id_idx.sql was applied by Migrate
+	var idxCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'follower_orders' AND indexname = 'follower_orders_broker_order_id_idx'`).Scan(&idxCount); err != nil {
+		t.Fatalf("query pg_indexes: %v", err)
+	}
+	if idxCount != 1 {
+		t.Errorf("follower_orders_broker_order_id_idx count = %d, want 1", idxCount)
+	}
+}
+
+func TestSingleActiveMasterByBroker(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	// 0 masters -> ErrNotFound
+	if _, err := s.SingleActiveMasterByBroker(ctx, "angelone"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("0 masters = %v, want ErrNotFound", err)
+	}
+
+	// Seed a kite master (must not affect angelone)
+	_ = seedAccount(t, s, "master")
+	if _, err := s.SingleActiveMasterByBroker(ctx, "angelone"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("other broker master = %v, want ErrNotFound", err)
+	}
+
+	// 1 active angelone master -> returns its ID
+	aoMaster1 := uuid.New()
+	if err := s.CreateAccount(ctx, aoMaster1, "AO Master 1", "master", "angelone", "M-AO-1", "k1", "s1", ""); err != nil {
+		t.Fatalf("CreateAccount aoMaster1: %v", err)
+	}
+	got, err := s.SingleActiveMasterByBroker(ctx, "angelone")
+	if err != nil || got != aoMaster1 {
+		t.Fatalf("1 master = (%v, %v), want (%v, nil)", got, err, aoMaster1)
+	}
+
+	// 2 active angelone masters -> ambiguous -> ErrNotFound
+	aoMaster2 := uuid.New()
+	if err := s.CreateAccount(ctx, aoMaster2, "AO Master 2", "master", "angelone", "M-AO-2", "k2", "s2", ""); err != nil {
+		t.Fatalf("CreateAccount aoMaster2: %v", err)
+	}
+	if _, err := s.SingleActiveMasterByBroker(ctx, "angelone"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("2 masters = %v, want ErrNotFound", err)
+	}
+}
+
 
 
