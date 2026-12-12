@@ -22,6 +22,13 @@ type AccountLookup interface {
 	AccountByBrokerUserID(ctx context.Context, brokerUserID string) (id uuid.UUID, role string, apiSecret string, err error)
 }
 
+// OrderAccountLookup resolves account ownership for Angel One postbacks
+// when client_code is not provided in the request or payload.
+type OrderAccountLookup interface {
+	FollowerAccountByOrderOrTag(ctx context.Context, brokerOrderID, tag string) (uuid.UUID, error)
+	SingleActiveMasterByBroker(ctx context.Context, brokerName string) (uuid.UUID, error)
+}
+
 // Handler is an http.Handler for Angel One SmartAPI postback webhooks.
 type Handler struct {
 	Accounts        AccountLookup
@@ -38,7 +45,7 @@ func (h *Handler) log() *slog.Logger {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	p, err := goangelone.ParsePostbackRequest(r)
+	p, err := parsePostbackRequest(r)
 	if err != nil {
 		h.log().Warn("angelone postback: malformed json body", "error", err)
 		http.Error(w, "malformed body", http.StatusBadRequest)
@@ -61,14 +68,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	raw, _ := json.Marshal(p)
 
-	ts := angelone.ParseOrderTimestamp(p.ExchOrderUpdate, p.UpdateTime, p.FillTime)
+	ts := angelone.ParseOrderTimestamp(p.ExchOrderUpdate, p.UpdateTime, p.FillTime, p.OrderExecutionTime)
 	if ts.IsZero() {
 		ts = domain.NowIST()
 	}
 
-	avgPrice := p.AveragePrice
+	avgPrice := p.AveragePrice.Decimal
 	if avgPrice.IsZero() && !p.Price.IsZero() {
-		avgPrice = p.Price
+		avgPrice = p.Price.Decimal
 	}
 
 	txType := "BUY"
@@ -88,17 +95,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	product := angelone.NormalizeProduct(p.ProductType)
 
-	// SmartAPI PostbackPayload omits clientcode/checksum. Resolve via ?client_code= / X-ClientCode when provided,
-	// or route follower updates directly by BrokerOrderID when using a shared app webhook URL.
+	// SmartAPI PostbackPayload often omits clientcode. Resolve via:
+	// 1. ?client_code= / X-ClientCode / payload clientcode|user-id
+	// 2. follower_orders lookup by broker_order_id or idempotency_tag
+	// 3. single active Angel One master account (when not a follower-prefixed tag)
 	clientCode := strings.TrimSpace(r.URL.Query().Get("client_code"))
 	if clientCode == "" {
 		clientCode = strings.TrimSpace(r.Header.Get("X-ClientCode"))
 	}
+	if clientCode == "" {
+		clientCode = p.effectiveClientCode()
+	}
 
 	var accountID uuid.UUID
 	var role string
+	ctx := r.Context()
 	if clientCode != "" && h.Accounts != nil {
-		ctx := r.Context()
 		var lookupErr error
 		if bal, ok := h.Accounts.(interface {
 			AccountByBrokerAndUserID(ctx context.Context, brokerName, brokerUserID string) (uuid.UUID, string, string, error)
@@ -115,8 +127,39 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-	} else if strings.TrimSpace(p.OrderID) != "" {
-		role = "follower"
+	} else if strings.TrimSpace(p.OrderID) != "" || strings.TrimSpace(p.OrderTag) != "" {
+		if oal, ok := h.Accounts.(OrderAccountLookup); ok {
+			fID, fErr := oal.FollowerAccountByOrderOrTag(ctx, strings.TrimSpace(p.OrderID), strings.TrimSpace(p.OrderTag))
+			if fErr == nil {
+				accountID = fID
+				role = "follower"
+			} else if !errors.Is(fErr, domain.ErrNotFound) {
+				h.log().Error("angelone postback: follower order lookup failed, dropping",
+					"order_id", p.OrderID, "tag", p.OrderTag, "error", fErr)
+				w.WriteHeader(http.StatusOK)
+				return
+			} else if !isFollowerOnlyTag(p.OrderTag) {
+				if mID, mErr := oal.SingleActiveMasterByBroker(ctx, "angelone"); mErr == nil {
+					accountID = mID
+					role = "master"
+				} else {
+					h.log().Warn("angelone postback: unable to resolve account without client_code, dropping",
+						"order_id", p.OrderID, "tag", p.OrderTag)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+			} else {
+				h.log().Warn("angelone postback: follower-tagged order not found, dropping",
+					"order_id", p.OrderID, "tag", p.OrderTag)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		} else if strings.TrimSpace(p.OrderID) != "" {
+			role = "follower"
+		} else {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 	} else {
 		w.WriteHeader(http.StatusOK)
 		return
@@ -134,8 +177,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Product:         product,
 				OrderType:       orderType,
 				FilledQuantity:  int(p.FilledShares),
-				Price:           p.Price,
-				TriggerPrice:    p.TriggerPrice,
+				Price:           p.Price.Decimal,
+				TriggerPrice:    p.TriggerPrice.Decimal,
 				AveragePrice:    avgPrice,
 				Status:          normStatus,
 				OrderTimestamp:  ts,
@@ -171,4 +214,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusOK)
+}
+
+func isFollowerOnlyTag(tag string) bool {
+	t := strings.ToLower(strings.TrimSpace(tag))
+	if t == "" {
+		return false
+	}
+	return strings.HasPrefix(t, domain.SquareOffTagPrefix) || strings.HasPrefix(t, "rb")
 }
