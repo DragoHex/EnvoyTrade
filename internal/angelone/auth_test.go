@@ -7,7 +7,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -290,5 +292,71 @@ func TestTranslateError_RMSNeverContainsTimeout(t *testing.T) {
 func TestNewSDKClient_InvalidProxyReturnsError(t *testing.T) {
 	if _, err := NewSDKClient("api-key-1", "://bad-proxy", "203.0.113.10", nil); err == nil {
 		t.Fatalf("expected error for invalid proxy URL, got nil")
+	}
+}
+
+func newConnectCaptureProxy(t *testing.T) (*httptest.Server, *[]string) {
+	t.Helper()
+	var mu sync.Mutex
+	var hosts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hosts = append(hosts, r.Host)
+		mu.Unlock()
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hosts
+}
+
+func TestNewSDKClient_TargetsV2BaseURI(t *testing.T) {
+	cases := []struct {
+		name     string
+		publicIP string
+		sess     *SessionJSON
+	}{
+		{
+			name:     "ipv6 proxy IP",
+			publicIP: "2401:c080:2400:16b8:609f:1239:b900:5ff4",
+			sess:     &SessionJSON{JWTToken: "jwt-1", RefreshToken: "ref-1", FeedToken: "feed-1", ClientCode: "A123"},
+		},
+		{
+			name:     "ipv4 proxy IP",
+			publicIP: "148.113.41.42",
+			sess:     nil,
+		},
+		{
+			name:     "whitespace padded ipv6 and empty session",
+			publicIP: "  2401:c080:2400:16b8:609f:1239:b900:5ff4  ",
+			sess:     &SessionJSON{},
+		},
+		{
+			name:     "empty public IP",
+			publicIP: "",
+			sess:     nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proxySrv, seenHosts := newConnectCaptureProxy(t)
+			u, err := url.Parse(proxySrv.URL)
+			if err != nil {
+				t.Fatalf("parse proxy url: %v", err)
+			}
+			client, err := NewSDKClient("api-key-1", u.String(), tc.publicIP, tc.sess)
+			if err != nil {
+				t.Fatalf("NewSDKClient error = %v", err)
+			}
+
+			_, _ = client.GenerateSession(context.Background(), "A123", "1234", "123456")
+
+			if len(*seenHosts) == 0 {
+				t.Fatalf("expected CONNECT request through proxy, got none")
+			}
+			if (*seenHosts)[0] != "apiconnect-v2.angelone.in:443" {
+				t.Fatalf("CONNECT host = %q, want %q", (*seenHosts)[0], "apiconnect-v2.angelone.in:443")
+			}
+		})
 	}
 }

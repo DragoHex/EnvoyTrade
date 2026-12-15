@@ -83,16 +83,16 @@ type AuthAPI interface {
 // AuthClientFactory builds an AuthAPI client configured with APIKey, optional proxy URL, and public IP.
 type AuthClientFactory func(apiKey, proxyURL, publicIP string, sess *SessionJSON) (AuthAPI, error)
 
+// V2BaseURI is Angel One SmartAPI's dual-stack (IPv4 + IPv6) REST endpoint.
+const V2BaseURI = "https://apiconnect-v2.angelone.in"
+
 func pooledAngelOneHTTPClient(proxyURL string) (*http.Client, error) {
 	return broker.ClientForProxyURL(proxyURL)
 }
 
-func newSDKClientWithHTTP(apiKey, proxyURL, publicIP string, sess *SessionJSON) (*goangelone.Client, error) {
-	httpClient, err := pooledAngelOneHTTPClient(proxyURL)
-	if err != nil {
-		return nil, fmt.Errorf("build angelone http client: %w", err)
-	}
+func newSDKClientWithHTTPClient(apiKey string, httpClient *http.Client, publicIP string, sess *SessionJSON) *goangelone.Client {
 	opts := []goangelone.Option{
+		goangelone.WithBaseURI(V2BaseURI),
 		goangelone.WithHTTPClient(httpClient),
 	}
 	if ip := strings.TrimSpace(publicIP); ip != "" {
@@ -112,7 +112,15 @@ func newSDKClientWithHTTP(apiKey, proxyURL, publicIP string, sess *SessionJSON) 
 			opts = append(opts, goangelone.WithClientCode(c))
 		}
 	}
-	return goangelone.NewClient(strings.TrimSpace(apiKey), opts...), nil
+	return goangelone.NewClient(strings.TrimSpace(apiKey), opts...)
+}
+
+func newSDKClientWithHTTP(apiKey, proxyURL, publicIP string, sess *SessionJSON) (*goangelone.Client, error) {
+	httpClient, err := pooledAngelOneHTTPClient(proxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("build angelone http client: %w", err)
+	}
+	return newSDKClientWithHTTPClient(apiKey, httpClient, publicIP, sess), nil
 }
 
 // NewSDKClient constructs a *goangelone.Client configured with pooled HTTP transport routing, static IP headers, and optional session.

@@ -3,6 +3,9 @@ package angelone
 import (
 	"context"
 	"errors"
+	"net"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -283,5 +286,69 @@ func TestBroker_CancelOrder_UnproxiedAndTranslatedError(t *testing.T) {
 	}, true, nil)
 	if _, err := proxied.CancelOrder(context.Background(), "regular", "ORD-1"); !errors.Is(err, domain.ErrAuthExpired) {
 		t.Fatalf("expected ErrAuthExpired, got %v", err)
+	}
+}
+
+func TestNewLiveBroker_TargetsV2BaseURI(t *testing.T) {
+	cases := []struct {
+		name     string
+		publicIP string
+	}{
+		{name: "ipv6 proxy IP", publicIP: "2401:c080:2400:16b8:609f:1239:b900:5ff4"},
+		{name: "ipv4 proxy IP", publicIP: "148.113.41.42"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proxySrv, seenHosts := newConnectCaptureProxy(t)
+			u, err := url.Parse(proxySrv.URL)
+			if err != nil {
+				t.Fatalf("parse proxy url: %v", err)
+			}
+			host, portStr, err := net.SplitHostPort(u.Host)
+			if err != nil {
+				t.Fatalf("split host port: %v", err)
+			}
+			port, err := strconv.Atoi(portStr)
+			if err != nil {
+				t.Fatalf("atoi port: %v", err)
+			}
+
+			b, err := NewLiveBroker("api-key-1", &SessionJSON{JWTToken: "jwt-1", ClientCode: "A123"}, &goangelone.ProxyConfig{
+				Scheme: u.Scheme,
+				Host:   host,
+				Port:   port,
+			}, tc.publicIP, nil)
+			if err != nil {
+				t.Fatalf("NewLiveBroker error = %v", err)
+			}
+			if !b.IsProxied() {
+				t.Fatal("expected IsProxied() = true")
+			}
+
+			_, _ = b.GetOrders(context.Background())
+
+			if len(*seenHosts) == 0 {
+				t.Fatalf("expected CONNECT request through proxy, got none")
+			}
+			if (*seenHosts)[0] != "apiconnect-v2.angelone.in:443" {
+				t.Fatalf("CONNECT host = %q, want %q", (*seenHosts)[0], "apiconnect-v2.angelone.in:443")
+			}
+		})
+	}
+}
+
+func TestNewLiveBroker_DirectAndInvalidProxy(t *testing.T) {
+	direct, err := NewLiveBroker("api-key-1", nil, nil, "", nil)
+	if err != nil {
+		t.Fatalf("NewLiveBroker direct error = %v", err)
+	}
+	if direct.IsProxied() {
+		t.Fatal("expected IsProxied() = false for nil proxyCfg")
+	}
+
+	if _, err := NewLiveBroker("api-key-1", nil, &goangelone.ProxyConfig{Scheme: "ftp", Host: "proxy.example", Port: 443}, "", nil); err != nil {
+		// Note: broker.RESTClientFor validates host only; empty host falls back to direct.
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

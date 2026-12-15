@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -48,10 +49,11 @@ func NewBroker(api API, proxied bool, resolver InstrumentLookup) *Broker {
 
 // NewLiveBroker constructs a live Angel One Broker configured with pooled static proxy or direct egress.
 func NewLiveBroker(apiKey string, sess *SessionJSON, proxyCfg *goangelone.ProxyConfig, publicIP string, resolver InstrumentLookup) (*Broker, error) {
-	var opts []goangelone.Option
+	var httpClient *http.Client
 	proxied := false
 	if proxyCfg != nil && strings.TrimSpace(proxyCfg.Host) != "" {
-		httpClient, err := broker.RESTClientFor(broker.ProxyConfig{
+		var err error
+		httpClient, err = broker.RESTClientFor(broker.ProxyConfig{
 			Scheme:       proxyCfg.Scheme,
 			Host:         proxyCfg.Host,
 			Port:         proxyCfg.Port,
@@ -61,30 +63,12 @@ func NewLiveBroker(apiKey string, sess *SessionJSON, proxyCfg *goangelone.ProxyC
 		if err != nil {
 			return nil, fmt.Errorf("build angelone proxy client: %w", err)
 		}
-		opts = append(opts, goangelone.WithHTTPClient(httpClient))
 		proxied = true
 	} else {
-		opts = append(opts, goangelone.WithHTTPClient(broker.DirectClient()))
-	}
-	if ip := strings.TrimSpace(publicIP); ip != "" {
-		opts = append(opts, goangelone.WithClientIPs("", ip))
-	}
-	if sess != nil {
-		if t := strings.TrimSpace(sess.JWTToken); t != "" {
-			opts = append(opts, goangelone.WithAccessToken(t))
-		}
-		if r := strings.TrimSpace(sess.RefreshToken); r != "" {
-			opts = append(opts, goangelone.WithRefreshToken(r))
-		}
-		if f := strings.TrimSpace(sess.FeedToken); f != "" {
-			opts = append(opts, goangelone.WithFeedToken(f))
-		}
-		if c := strings.TrimSpace(sess.ClientCode); c != "" {
-			opts = append(opts, goangelone.WithClientCode(c))
-		}
+		httpClient = broker.DirectClient()
 	}
 
-	client := goangelone.NewClient(strings.TrimSpace(apiKey), opts...)
+	client := newSDKClientWithHTTPClient(apiKey, httpClient, publicIP, sess)
 	return NewBroker(client, proxied, resolver), nil
 }
 

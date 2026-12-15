@@ -15,11 +15,12 @@ import (
 )
 
 type fakeRenewerStore struct {
-	mu       sync.Mutex
-	accounts []domain.Account
-	authInfo map[uuid.UUID]domain.AccountAuthInfo
-	proxies  map[string]domain.ProxyIP
-	saved    map[uuid.UUID]savedTokenRecord
+	mu          sync.Mutex
+	accounts    []domain.Account
+	accountsErr error
+	authInfo    map[uuid.UUID]domain.AccountAuthInfo
+	proxies     map[string]domain.ProxyIP
+	saved       map[uuid.UUID]savedTokenRecord
 }
 
 type savedTokenRecord struct {
@@ -32,6 +33,9 @@ type savedTokenRecord struct {
 func (f *fakeRenewerStore) Accounts(ctx context.Context, ids []uuid.UUID) ([]domain.Account, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.accountsErr != nil {
+		return nil, f.accountsErr
+	}
 	return f.accounts, nil
 }
 
@@ -222,4 +226,100 @@ func TestRenewer_ContextCancelledDuringBackoffStopsImmediately(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Errorf("expected exactly 1 renewFn call after ctx cancellation, got %d", calls.Load())
 	}
+}
+
+func TestRenewer_RenewAll_FiltersByActiveNotStatus(t *testing.T) {
+	t.Setenv("ENCRYPTION_KEY", "test-key-32-bytes-long-for-test!")
+	encPass, _ := crypto.Encrypt("secret-pin")
+	encTotp, _ := crypto.Encrypt("JBSWY3DPEHPK3PXP")
+
+	idActiveOK := uuid.New()
+	idActiveError := uuid.New() // Simulates token_expires_at <= 06:00 IST -> Store.Accounts sets Status="error"
+	idActiveUnauth := uuid.New()
+	idActiveFailThenContinue := uuid.New()
+	idInactive := uuid.New()
+	idOtherBroker := uuid.New()
+
+	makeAuth := func(id uuid.UUID, code string) domain.AccountAuthInfo {
+		return domain.AccountAuthInfo{
+			ID:                  id,
+			Broker:              "angelone",
+			BrokerAccountID:     code,
+			ApiKey:              "key-1",
+			EncryptedPassword:   encPass,
+			EncryptedTotpSecret: encTotp,
+			AuthStatus:          "authenticated",
+		}
+	}
+
+	store := &fakeRenewerStore{
+		accounts: []domain.Account{
+			{ID: idActiveOK, Broker: "angelone", BrokerAccountID: "A1", Active: true, Status: "active"},
+			{ID: idActiveError, Broker: "AngelOne", BrokerAccountID: "A2", Active: true, Status: "error"},
+			{ID: idActiveFailThenContinue, Broker: "angel", BrokerAccountID: "FAIL1", Active: true, Status: "pending"},
+			{ID: idActiveUnauth, Broker: "angelone", BrokerAccountID: "A3", Active: true, Status: "unauthenticated"},
+			{ID: idInactive, Broker: "angelone", BrokerAccountID: "INACT", Active: false, Status: "active"},
+			{ID: idOtherBroker, Broker: "dhan", BrokerAccountID: "DH1", Active: true, Status: "active"},
+		},
+		authInfo: map[uuid.UUID]domain.AccountAuthInfo{
+			idActiveOK:               makeAuth(idActiveOK, "A1"),
+			idActiveError:            makeAuth(idActiveError, "A2"),
+			idActiveFailThenContinue: makeAuth(idActiveFailThenContinue, "FAIL1"),
+			idActiveUnauth:           makeAuth(idActiveUnauth, "A3"),
+			idInactive:               makeAuth(idInactive, "INACT"),
+			idOtherBroker:            makeAuth(idOtherBroker, "DH1"),
+		},
+	}
+
+	var mu sync.Mutex
+	renewed := make(map[string]bool)
+	renewer := NewRenewer(store, nil)
+	renewer.RetryDelay = 1 * time.Millisecond
+	renewer.RenewFunc = func(ctx context.Context, creds RenewCredentials) (*SessionJSON, error) {
+		mu.Lock()
+		renewed[creds.ClientCode] = true
+		mu.Unlock()
+		if creds.ClientCode == "FAIL1" {
+			return nil, domain.ErrAuthExpired
+		}
+		return &SessionJSON{
+			JWTToken:     makeTestJWT(t, creds.ClientCode, time.Now().Add(12*time.Hour).Unix()),
+			RefreshToken: "ref-new",
+			FeedToken:    "feed-new",
+			ClientCode:   creds.ClientCode,
+		}, nil
+	}
+
+	if err := renewer.RenewAll(context.Background()); err != nil {
+		t.Fatalf("RenewAll error = %v", err)
+	}
+
+	for _, want := range []string{"A1", "A2", "FAIL1", "A3"} {
+		if !renewed[want] {
+			t.Errorf("expected active Angel One account %s to be renewed", want)
+		}
+	}
+	for _, skip := range []string{"INACT", "DH1"} {
+		if renewed[skip] {
+			t.Errorf("expected account %s to be skipped", skip)
+		}
+	}
+}
+
+func TestRenewer_RenewAll_EdgeCases(t *testing.T) {
+	t.Run("empty accounts returns nil", func(t *testing.T) {
+		renewer := NewRenewer(&fakeRenewerStore{}, nil)
+		if err := renewer.RenewAll(context.Background()); err != nil {
+			t.Fatalf("expected nil for empty accounts, got %v", err)
+		}
+	})
+
+	t.Run("store error is propagated", func(t *testing.T) {
+		wantErr := errors.New("db down")
+		renewer := NewRenewer(&fakeRenewerStore{accountsErr: wantErr}, nil)
+		err := renewer.RenewAll(context.Background())
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("expected %v, got %v", wantErr, err)
+		}
+	})
 }

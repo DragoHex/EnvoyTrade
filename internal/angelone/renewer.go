@@ -82,8 +82,7 @@ func (r *Renewer) RenewAll(ctx context.Context) error {
 		if b != "angelone" && b != "angel" {
 			continue
 		}
-		status := strings.ToLower(strings.TrimSpace(acc.Status))
-		if status != "active" && status != "ok" && status != "pending" {
+		if !acc.Active {
 			continue
 		}
 
