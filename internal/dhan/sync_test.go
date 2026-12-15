@@ -108,7 +108,7 @@ func TestPortfolioSyncer_SyncAccountPortfolio_Positive(t *testing.T) {
 		positions: []models.Position{
 			{
 				TradingSymbol:    "TATASTEEL",
-				ProductType:      "CNC",
+				ProductType:      "INTRADAY",
 				NetQty:           50,
 				BuyAvg:           decimal.NewFromFloat(120.0),
 				RealizedProfit:   decimal.NewFromFloat(100.0),
@@ -334,6 +334,250 @@ func TestPortfolioSyncer_SyncAccountPortfolio_PreservesOrComputesExpiry(t *testi
 		}
 		if store.expiresAtUpdated == nil || !store.expiresAtUpdated.Equal(futureExpiry) {
 			t.Errorf("expiresAtUpdated = %v, want %v", store.expiresAtUpdated, futureExpiry)
+		}
+	})
+}
+
+func TestPortfolioSyncer_SyncAccountPortfolio_MTM(t *testing.T) {
+	runSync := func(t *testing.T, positions []models.Position) *fakeSyncStore {
+		t.Helper()
+		accountID := uuid.New()
+		futureExpiry := time.Now().UTC().Add(18 * time.Hour).Truncate(time.Second)
+		store := &fakeSyncStore{
+			authInfo: domain.AccountAuthInfo{
+				ID:              accountID,
+				Broker:          "dhan",
+				BrokerAccountID: "1000000001",
+				AccessToken:     "valid-token",
+				AuthStatus:      "authenticated",
+				TokenExpiresAt:  &futureExpiry,
+			},
+		}
+		api := &fakeDhanSyncAPI{
+			positions: positions,
+			funds: models.FundLimitResponse{
+				AvailableBalance: decimal.NewFromFloat(100000.00),
+			},
+		}
+		syncer := &dhan.PortfolioSyncer{
+			Store: store,
+			APIFactory: func(clientID, token string, proxyCfg *dhan.ProxyConfig) (dhan.SyncAPI, error) {
+				return api, nil
+			},
+		}
+		if err := syncer.SyncAccountPortfolio(context.Background(), accountID); err != nil {
+			t.Fatalf("SyncAccountPortfolio failed: %v", err)
+		}
+		return store
+	}
+
+	// Positive cases
+	t.Run("Positive: Open position only", func(t *testing.T) {
+		store := runSync(t, []models.Position{
+			{
+				TradingSymbol:    "NIFTY26DECFUT",
+				ProductType:      "INTRADAY",
+				NetQty:           50,
+				RealizedProfit:   decimal.Zero,
+				UnrealizedProfit: decimal.NewFromFloat(1250.50),
+			},
+		})
+		if !store.syncedMargin.TotalMtm.Equal(decimal.NewFromFloat(1250.50)) {
+			t.Errorf("TotalMtm = %s, want 1250.50", store.syncedMargin.TotalMtm)
+		}
+		if !store.syncedMargin.RealizedPnl.IsZero() {
+			t.Errorf("RealizedPnl = %s, want 0", store.syncedMargin.RealizedPnl)
+		}
+		if got := store.syncedMargin.ProductMtm["INTRADAY"]; !got.Equal(decimal.NewFromFloat(1250.50)) {
+			t.Errorf("ProductMtm[INTRADAY] = %s, want 1250.50", got)
+		}
+		if len(store.syncedPos) != 1 || !store.syncedPos[0].Mtm.Equal(decimal.NewFromFloat(1250.50)) {
+			t.Errorf("syncedPos[0].Mtm = %v, want 1250.50", store.syncedPos)
+		}
+	})
+
+	t.Run("Positive: Closed position only includes realized PnL in TotalMtm", func(t *testing.T) {
+		store := runSync(t, []models.Position{
+			{
+				TradingSymbol:    "BANKNIFTY26DEC52000CE",
+				PositionType:     "CLOSED",
+				ProductType:      "MARGIN",
+				NetQty:           0,
+				RealizedProfit:   decimal.NewFromFloat(3200.00),
+				UnrealizedProfit: decimal.Zero,
+			},
+		})
+		if !store.syncedMargin.TotalMtm.Equal(decimal.NewFromFloat(3200.00)) {
+			t.Errorf("TotalMtm = %s, want 3200.00", store.syncedMargin.TotalMtm)
+		}
+		if !store.syncedMargin.RealizedPnl.Equal(decimal.NewFromFloat(3200.00)) {
+			t.Errorf("RealizedPnl = %s, want 3200.00", store.syncedMargin.RealizedPnl)
+		}
+		if got := store.syncedMargin.ProductMtm["MARGIN"]; !got.Equal(decimal.NewFromFloat(3200.00)) {
+			t.Errorf("ProductMtm[MARGIN] = %s, want 3200.00", got)
+		}
+		if len(store.syncedPos) != 1 || !store.syncedPos[0].Mtm.Equal(decimal.NewFromFloat(3200.00)) {
+			t.Errorf("syncedPos[0].Mtm = %v, want 3200.00", store.syncedPos)
+		}
+	})
+
+	t.Run("Positive: Mixed open, partially closed, and fully closed positions", func(t *testing.T) {
+		store := runSync(t, []models.Position{
+			{
+				TradingSymbol:    "NIFTY26DECFUT",
+				ProductType:      "INTRADAY",
+				NetQty:           75,
+				RealizedProfit:   decimal.NewFromFloat(1500.00),
+				UnrealizedProfit: decimal.NewFromFloat(2250.00),
+			},
+			{
+				TradingSymbol:    "GOLD26DECFUT",
+				PositionType:     "CLOSED",
+				ProductType:      "MARGIN",
+				NetQty:           0,
+				RealizedProfit:   decimal.NewFromFloat(5000.00),
+				UnrealizedProfit: decimal.Zero,
+			},
+		})
+		if !store.syncedMargin.TotalMtm.Equal(decimal.NewFromFloat(8750.00)) {
+			t.Errorf("TotalMtm = %s, want 8750.00", store.syncedMargin.TotalMtm)
+		}
+		if !store.syncedMargin.RealizedPnl.Equal(decimal.NewFromFloat(6500.00)) {
+			t.Errorf("RealizedPnl = %s, want 6500.00", store.syncedMargin.RealizedPnl)
+		}
+		if store.syncedMargin.NetQty != 75 {
+			t.Errorf("NetQty = %d, want 75", store.syncedMargin.NetQty)
+		}
+		if got := store.syncedMargin.ProductMtm["INTRADAY"]; !got.Equal(decimal.NewFromFloat(3750.00)) {
+			t.Errorf("ProductMtm[INTRADAY] = %s, want 3750.00", got)
+		}
+		if got := store.syncedMargin.ProductMtm["MARGIN"]; !got.Equal(decimal.NewFromFloat(5000.00)) {
+			t.Errorf("ProductMtm[MARGIN] = %s, want 5000.00", got)
+		}
+	})
+
+	// Negative cases
+	t.Run("Negative: Closed loss nets against open gain", func(t *testing.T) {
+		store := runSync(t, []models.Position{
+			{
+				TradingSymbol:    "NIFTY26DEC24000CE",
+				ProductType:      "INTRADAY",
+				NetQty:           50,
+				RealizedProfit:   decimal.Zero,
+				UnrealizedProfit: decimal.NewFromFloat(3000.00),
+			},
+			{
+				TradingSymbol:    "NIFTY26DEC24000PE",
+				PositionType:     "CLOSED",
+				ProductType:      "INTRADAY",
+				NetQty:           0,
+				RealizedProfit:   decimal.NewFromFloat(-5000.00),
+				UnrealizedProfit: decimal.Zero,
+			},
+		})
+		if !store.syncedMargin.TotalMtm.Equal(decimal.NewFromFloat(-2000.00)) {
+			t.Errorf("TotalMtm = %s, want -2000.00", store.syncedMargin.TotalMtm)
+		}
+		if !store.syncedMargin.RealizedPnl.Equal(decimal.NewFromFloat(-5000.00)) {
+			t.Errorf("RealizedPnl = %s, want -5000.00", store.syncedMargin.RealizedPnl)
+		}
+		if got := store.syncedMargin.ProductMtm["INTRADAY"]; !got.Equal(decimal.NewFromFloat(-2000.00)) {
+			t.Errorf("ProductMtm[INTRADAY] = %s, want -2000.00", got)
+		}
+	})
+
+	t.Run("Negative: CNC positions are excluded from synced positions and MTM", func(t *testing.T) {
+		store := runSync(t, []models.Position{
+			{
+				TradingSymbol:    "RELIANCE",
+				ProductType:      "CNC",
+				NetQty:           10,
+				RealizedProfit:   decimal.NewFromFloat(900.00),
+				UnrealizedProfit: decimal.NewFromFloat(100.00),
+			},
+			{
+				TradingSymbol:    "NIFTY26DECFUT",
+				ProductType:      "MARGIN",
+				NetQty:           25,
+				RealizedProfit:   decimal.NewFromFloat(200.00),
+				UnrealizedProfit: decimal.Zero,
+			},
+		})
+		if len(store.syncedPos) != 1 || store.syncedPos[0].Instrument != "NIFTY26DECFUT" {
+			t.Errorf("expected CNC position to be filtered out, got %+v", store.syncedPos)
+		}
+		if !store.syncedMargin.TotalMtm.Equal(decimal.NewFromFloat(200.00)) {
+			t.Errorf("TotalMtm = %s, want 200.00", store.syncedMargin.TotalMtm)
+		}
+		if !store.syncedMargin.RealizedPnl.Equal(decimal.NewFromFloat(200.00)) {
+			t.Errorf("RealizedPnl = %s, want 200.00", store.syncedMargin.RealizedPnl)
+		}
+		if store.syncedMargin.NetQty != 25 {
+			t.Errorf("NetQty = %d, want 25", store.syncedMargin.NetQty)
+		}
+		if _, exists := store.syncedMargin.ProductMtm["CNC"]; exists {
+			t.Errorf("CNC must not appear in ProductMtm: %+v", store.syncedMargin.ProductMtm)
+		}
+	})
+
+	// Edge cases
+	t.Run("Edge: Empty positions", func(t *testing.T) {
+		store := runSync(t, nil)
+		if !store.syncedMargin.TotalMtm.IsZero() {
+			t.Errorf("TotalMtm = %s, want 0", store.syncedMargin.TotalMtm)
+		}
+		if !store.syncedMargin.RealizedPnl.IsZero() {
+			t.Errorf("RealizedPnl = %s, want 0", store.syncedMargin.RealizedPnl)
+		}
+		if store.syncedMargin.NetQty != 0 {
+			t.Errorf("NetQty = %d, want 0", store.syncedMargin.NetQty)
+		}
+		if len(store.syncedMargin.ProductMtm) != 0 {
+			t.Errorf("ProductMtm = %+v, want empty", store.syncedMargin.ProductMtm)
+		}
+	})
+
+	t.Run("Edge: Empty product type defaults to NRML", func(t *testing.T) {
+		store := runSync(t, []models.Position{
+			{
+				TradingSymbol:    "CRUDEOIL26DECFUT",
+				ProductType:      " ",
+				NetQty:           0,
+				RealizedProfit:   decimal.NewFromFloat(450.00),
+				UnrealizedProfit: decimal.Zero,
+			},
+		})
+		if got := store.syncedMargin.ProductMtm["NRML"]; !got.Equal(decimal.NewFromFloat(450.00)) {
+			t.Errorf("ProductMtm[NRML] = %s, want 450.00", got)
+		}
+		if len(store.syncedPos) != 1 || store.syncedPos[0].Product != "NRML" {
+			t.Errorf("syncedPos[0].Product = %+v, want NRML", store.syncedPos)
+		}
+	})
+
+	t.Run("Edge: Zero-sum closed position and decimal precision", func(t *testing.T) {
+		store := runSync(t, []models.Position{
+			{
+				TradingSymbol:    "SBIN-FLAT",
+				ProductType:      "intraday",
+				NetQty:           0,
+				RealizedProfit:   decimal.Zero,
+				UnrealizedProfit: decimal.Zero,
+			},
+			{
+				TradingSymbol:    "NIFTY-PREC",
+				ProductType:      "intraday",
+				NetQty:           25,
+				RealizedProfit:   decimal.RequireFromString("123.45"),
+				UnrealizedProfit: decimal.RequireFromString("-67.89"),
+			},
+		})
+		want := decimal.RequireFromString("55.56")
+		if !store.syncedMargin.TotalMtm.Equal(want) {
+			t.Errorf("TotalMtm = %s, want %s", store.syncedMargin.TotalMtm, want)
+		}
+		if got := store.syncedMargin.ProductMtm["INTRADAY"]; !got.Equal(want) {
+			t.Errorf("ProductMtm[INTRADAY] = %s, want %s", got, want)
 		}
 	})
 }

@@ -149,7 +149,13 @@ Every broker maintains unique symbol naming conventions, exchange segment identi
   - Normalization:
     - **Positions**: map to `domain.PositionSyncParam` (`Instrument`, `Product`, `Quantity`, `BuyPrice`, `SellPrice`, `Mtm`, `Pnl`).
     - **Holdings**: map to `domain.HoldingSyncParam` (`Instrument`, `SellableQuantity`, `BuyAveragePrice`).
-    - **Margins**: map to `domain.MarginSyncParam` (`NetQty`, `TotalMtm`, `RealizedPnl`, `AccountValue`, `AvailableCash`, `AvailableMargin`, `Status = "online"`).
+    - **Margins**: map to `domain.MarginSyncParam` (`NetQty`, `TotalMtm`, `RealizedPnl`, `AccountValue`, `AvailableCash`, `AvailableMargin`, `ProductMtm`, `Status = "online"`).
+- [ ] **MTM & P&L Parity (Kite Golden Standard)**:
+  - `TotalMtm` and per-position `Mtm` MUST aggregate **both realized and unrealized P&L** across **both open (`Quantity != 0`) and closed (`Quantity == 0`)** F&O/Commodity positions — never unrealized P&L alone.
+  - Strictly exclude `CNC` (equity delivery) positions from `SyncAccountPositions`, `TotalMtm`, `RealizedPnl`, `ProductMtm`, and `NetQty`.
+  - Populate `MarginSyncParam.ProductMtm` per normalized product from the same per-position `Mtm` values.
+  - `broker.Position.M2M` returned by `GetPositions(ctx)` MUST include realized + unrealized P&L (matching `PnL`).
+  - Cover open, closed, partially closed, mixed gain/loss, `CNC` exclusion, and empty-position cases with unit tests.
 - [ ] **Account State Transition**:
   - On successful sync: update `accounts.status = "active"`, `accounts.auth_status = "authenticated"`, clear `auth_error`, refresh `token_expires_at`.
   - On auth failure: update `accounts.auth_status = "unauthenticated"`, `accounts.status = "error"`.

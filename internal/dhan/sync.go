@@ -68,6 +68,42 @@ func isAuthError(err error) bool {
 		strings.Contains(msg, "http 401") || strings.Contains(msg, "status 401")
 }
 
+// PositionSummary holds aggregated F&O portfolio metrics for a Dhan account.
+type PositionSummary struct {
+	NetQty      int
+	TotalMtm    decimal.Decimal
+	RealizedPnl decimal.Decimal
+	ProductMtm  map[string]decimal.Decimal
+}
+
+func normalizeDhanProduct(product string) string {
+	prod := strings.ToUpper(strings.TrimSpace(product))
+	if prod == "" {
+		return "NRML"
+	}
+	return prod
+}
+
+// CalculatePositionMetrics aggregates F&O MTM and realized PnL across open and closed positions,
+// strictly excluding equity delivery (CNC) positions to match Kite's golden standard.
+func CalculatePositionMetrics(positions []models.Position) PositionSummary {
+	summary := PositionSummary{
+		ProductMtm: make(map[string]decimal.Decimal),
+	}
+	for _, p := range positions {
+		prod := normalizeDhanProduct(p.ProductType)
+		if prod == "CNC" {
+			continue
+		}
+		pnl := p.RealizedProfit.Add(p.UnrealizedProfit)
+		summary.NetQty += int(p.NetQty)
+		summary.TotalMtm = summary.TotalMtm.Add(pnl)
+		summary.RealizedPnl = summary.RealizedPnl.Add(p.RealizedProfit)
+		summary.ProductMtm[prod] = summary.ProductMtm[prod].Add(pnl)
+	}
+	return summary
+}
+
 // SyncAccountPortfolio syncs positions, holdings, and funds limits for a Dhan account.
 func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uuid.UUID) error {
 	authInfo, err := s.Store.AccountAuthInfo(ctx, accountID)
@@ -138,31 +174,27 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 	}
 
 	posParams := make([]domain.PositionSyncParam, 0, len(positions))
-	totalNetQty := 0
-	totalMtm := decimal.Zero
-	totalRealized := decimal.Zero
-
 	for _, p := range positions {
-		netQty := int(p.NetQty)
-		totalNetQty += netQty
-		mtm := p.UnrealizedProfit
-		totalMtm = totalMtm.Add(mtm)
-		totalRealized = totalRealized.Add(p.RealizedProfit)
+		prod := normalizeDhanProduct(p.ProductType)
+		if prod == "CNC" {
+			continue
+		}
 		pnl := p.RealizedProfit.Add(p.UnrealizedProfit)
 
 		posParams = append(posParams, domain.PositionSyncParam{
-			Product:      p.ProductType,
+			Product:      prod,
 			Instrument:   p.TradingSymbol,
-			Quantity:     netQty,
+			Quantity:     int(p.NetQty),
 			BuyPrice:     p.BuyAvg,
 			SellPrice:    p.SellAvg,
 			BuyQuantity:  int(p.BuyQty),
 			SellQuantity: int(p.SellQty),
-			Mtm:          mtm,
+			Mtm:          pnl,
 			Pnl:          pnl,
 			Action:       "exit",
 		})
 	}
+	metrics := CalculatePositionMetrics(positions)
 	if err := s.Store.SyncAccountPositions(ctx, accountID, posParams); err != nil {
 		return fmt.Errorf("sync positions to store: %w", err)
 	}
@@ -199,14 +231,15 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 
 	availCash := funds.AvailableBalance
 	availMargin := funds.AvailableBalance.Add(funds.CollateralAmount)
-	accountValue := availMargin.Add(totalMtm)
+	accountValue := availMargin.Add(metrics.TotalMtm)
 
 	marginParam := domain.MarginSyncParam{
-		NetQty:          totalNetQty,
-		TotalMtm:        totalMtm,
-		RealizedPnl:     totalRealized,
+		NetQty:          metrics.NetQty,
+		TotalMtm:        metrics.TotalMtm,
+		RealizedPnl:     metrics.RealizedPnl,
 		AccountValue:    accountValue,
 		Status:          "online",
+		ProductMtm:      metrics.ProductMtm,
 		AvailableCash:   &availCash,
 		AvailableMargin: &availMargin,
 	}

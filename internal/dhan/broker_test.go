@@ -275,12 +275,35 @@ func TestBroker_GetPositions(t *testing.T) {
 	if p.AveragePrice != 120.50 {
 		t.Errorf("AveragePrice=%f, want 120.50", p.AveragePrice)
 	}
-	if p.M2M != 250.00 {
-		t.Errorf("M2M=%f, want 250.00", p.M2M)
+	if p.M2M != 750.00 {
+		t.Errorf("M2M=%f, want 750.00 (realized + unrealized)", p.M2M)
 	}
 	if p.PnL != 750.00 {
 		t.Errorf("PnL=%f, want 750.00", p.PnL)
 	}
+
+	t.Run("closed position reports realized PnL in M2M", func(t *testing.T) {
+		closedAPI := &fakeDhanAPI{
+			positions: []models.Position{
+				{
+					TradingSymbol:    "NIFTY26DECFUT",
+					ExchangeSegment:  "NSE_FNO",
+					ProductType:      "INTRADAY",
+					NetQty:           0,
+					RealizedProfit:   decimal.NewFromFloat(-500.00),
+					UnrealizedProfit: decimal.Zero,
+				},
+			},
+		}
+		cb := dhan.NewBroker(closedAPI, true, resolver)
+		cPos, err := cb.GetPositions(context.Background())
+		if err != nil {
+			t.Fatalf("GetPositions failed: %v", err)
+		}
+		if len(cPos) != 1 || cPos[0].M2M != -500.00 || cPos[0].PnL != -500.00 {
+			t.Errorf("closed position M2M/PnL = %+v, want M2M=-500, PnL=-500", cPos)
+		}
+	})
 }
 
 func TestBroker_GetOrders_And_OpenOrders(t *testing.T) {
