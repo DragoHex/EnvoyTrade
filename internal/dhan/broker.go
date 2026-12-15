@@ -291,6 +291,7 @@ func (b *Broker) GetPositions(ctx context.Context) ([]broker.Position, error) {
 			exchange = "NFO"
 		}
 
+		totalPnL := realized + unrealized
 		out = append(out, broker.Position{
 			Exchange:      exchange,
 			Tradingsymbol: p.TradingSymbol,
@@ -298,8 +299,8 @@ func (b *Broker) GetPositions(ctx context.Context) ([]broker.Position, error) {
 			Quantity:      int(p.NetQty),
 			AveragePrice:  buyAvg,
 			LastPrice:     0,
-			M2M:           unrealized,
-			PnL:           realized + unrealized,
+			M2M:           totalPnL,
+			PnL:           totalPnL,
 		})
 	}
 	return out, nil
