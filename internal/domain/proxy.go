@@ -359,6 +359,26 @@ func ParseAndValidateProxyIP(input ProxyIPInput, now time.Time) (ProxyIP, error)
 	}, nil
 }
 
+// canonicalBrokerAlias maps known broker aliases to a canonical display label
+// and lowercase matching key. Unknown values are returned as trimmed/lowercased.
+func canonicalBrokerAlias(raw string) (display string, matchKey string) {
+	item := strings.TrimSpace(raw)
+	switch strings.ToLower(item) {
+	case "zerodha", "kite":
+		return "Zerodha", "zerodha"
+	case "dhan":
+		return "Dhan", "dhan"
+	case "testbroker", "test_broker":
+		return "TestBroker", "testbroker"
+	case "kotak", "kotakneo", "kotak_neo", "kotak-neo", "kotak neo":
+		return "Kotak", "kotak"
+	case "angel", "angelone", "angel_one", "angel-one", "angel one", "angelbroking", "angel broking", "angel_broking", "angel-broking":
+		return "AngelOne", "angelone"
+	default:
+		return item, strings.ToLower(item)
+	}
+}
+
 // NormalizeWhitelistedBrokers normalizes broker names:
 // "zerodha" / "kite" -> "Zerodha"
 // "testbroker" / "test_broker" -> "TestBroker"
@@ -371,25 +391,11 @@ func NormalizeWhitelistedBrokers(raw string) string {
 	parts := strings.Split(trimmed, ",")
 	normalized := make([]string, 0, len(parts))
 	for _, part := range parts {
-		item := strings.TrimSpace(part)
-		if item == "" {
+		if strings.TrimSpace(part) == "" {
 			continue
 		}
-		lower := strings.ToLower(item)
-		switch lower {
-		case "zerodha", "kite":
-			normalized = append(normalized, "Zerodha")
-		case "dhan":
-			normalized = append(normalized, "Dhan")
-		case "testbroker", "test_broker":
-			normalized = append(normalized, "TestBroker")
-		case "kotak", "kotakneo", "kotak_neo", "kotak-neo", "kotak neo":
-			normalized = append(normalized, "Kotak")
-		case "angel", "angelone", "angel_one", "angel-one", "angel one":
-			normalized = append(normalized, "AngelOne")
-		default:
-			normalized = append(normalized, item)
-		}
+		display, _ := canonicalBrokerAlias(part)
+		normalized = append(normalized, display)
 	}
 	return strings.Join(normalized, ", ")
 }
@@ -400,29 +406,11 @@ func (p ProxyIP) MatchesBroker(broker string) bool {
 	if strings.TrimSpace(p.WhitelistedBrokers) == "" {
 		return true
 	}
-	target := strings.ToLower(strings.TrimSpace(broker))
-	if target == "kite" {
-		target = "zerodha"
-	} else if target == "test_broker" {
-		target = "testbroker"
-	} else if target == "kotakneo" || target == "kotak_neo" || target == "kotak-neo" || target == "kotak neo" {
-		target = "kotak"
-	} else if target == "angel" || target == "angel_one" || target == "angel-one" || target == "angel one" {
-		target = "angelone"
-	}
+	_, target := canonicalBrokerAlias(broker)
 
 	parts := strings.Split(p.WhitelistedBrokers, ",")
 	for _, part := range parts {
-		cand := strings.ToLower(strings.TrimSpace(part))
-		if cand == "kite" {
-			cand = "zerodha"
-		} else if cand == "test_broker" {
-			cand = "testbroker"
-		} else if cand == "kotakneo" || cand == "kotak_neo" || cand == "kotak-neo" || cand == "kotak neo" {
-			cand = "kotak"
-		} else if cand == "angel" || cand == "angel_one" || cand == "angel-one" || cand == "angel one" {
-			cand = "angelone"
-		}
+		_, cand := canonicalBrokerAlias(part)
 		if cand == target {
 			return true
 		}

@@ -392,16 +392,20 @@ func TestProxyIP_MatchesBroker(t *testing.T) {
 	}
 
 	pAngel := domain.ProxyIP{WhitelistedBrokers: "AngelOne"}
-	for _, b := range []string{"angelone", "angel", "angel_one", "angel-one", "Angel One"} {
+	for _, b := range []string{"angelone", "angel", "angel_one", "angel-one", "Angel One", "angelbroking", "Angel Broking", "angel_broking", "angel-broking"} {
 		if !pAngel.MatchesBroker(b) {
 			t.Errorf("pAngel should match %q", b)
 		}
 	}
+	pAngelBroking := domain.ProxyIP{WhitelistedBrokers: "Angel Broking"}
+	if !pAngelBroking.MatchesBroker("angelone") {
+		t.Errorf("pAngelBroking should match 'angelone'")
+	}
 	if pAngel.MatchesBroker("dhan") {
 		t.Errorf("pAngel should NOT match 'dhan'")
 	}
-	if got := domain.NormalizeWhitelistedBrokers("angel, angel-one"); got != "AngelOne, AngelOne" {
-		t.Errorf("NormalizeWhitelistedBrokers = %q, want 'AngelOne, AngelOne'", got)
+	if got := domain.NormalizeWhitelistedBrokers("angel, angel-one, Angel Broking"); got != "AngelOne, AngelOne, AngelOne" {
+		t.Errorf("NormalizeWhitelistedBrokers = %q, want 'AngelOne, AngelOne, AngelOne'", got)
 	}
 }
 
@@ -567,6 +571,35 @@ Plan: QUARTERLY`
 		}
 		if parsed.WhitelistedBrokers != "Dhan" {
 			t.Errorf("expected WhitelistedBrokers Dhan, got %q", parsed.WhitelistedBrokers)
+		}
+	})
+
+	t.Run("angel broking config normalizes to AngelOne and matches angelone", func(t *testing.T) {
+		angelCfg := `IP (to be whitelisted in broker): 2401:c080:2400:16b8:609f:1239:b900:5ff4
+Host: dc6-mum-01.algoip.in
+Port: 443
+user_id: aip_live_9awap6xfs8jeeegv
+password: aip_sec_bt8lxu866q6yhl5m49pg2uzh9ae6mhux
+Whitelisted Brokers: Angel Broking
+Valid From: 2026-12-14 14:55:22 (IST)
+Valid Until: 2027-03-14 14:55:22 (IST)
+Plan: QUARTERLY`
+		in, err := domain.ParseProxyConfigText(angelCfg)
+		if err != nil {
+			t.Fatalf("ParseProxyConfigText error: %v", err)
+		}
+		validated, err := domain.ParseAndValidateProxyIP(in, time.Now())
+		if err != nil {
+			t.Fatalf("ParseAndValidateProxyIP error: %v", err)
+		}
+		if validated.WhitelistedBrokers != "AngelOne" {
+			t.Errorf("WhitelistedBrokers = %q, want AngelOne", validated.WhitelistedBrokers)
+		}
+		if !validated.MatchesBroker("angelone") {
+			t.Errorf("expected validated Angel Broking proxy IP to match 'angelone'")
+		}
+		if validated.BrokerPriority("angelone") != 1 {
+			t.Errorf("BrokerPriority('angelone') = %d, want 1", validated.BrokerPriority("angelone"))
 		}
 	})
 }

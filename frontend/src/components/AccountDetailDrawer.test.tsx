@@ -939,6 +939,10 @@ describe('AccountDetailDrawer', () => {
     expect(isCompatibleIP('Angel One', 'angel')).toBe(true)
     expect(isCompatibleIP('angel-one', 'angelone')).toBe(true)
     expect(isCompatibleIP('angel_one', 'angelone')).toBe(true)
+    expect(isCompatibleIP('Angel Broking', 'angelone')).toBe(true)
+    expect(isCompatibleIP('angel-broking', 'angelone')).toBe(true)
+    expect(isCompatibleIP('angel_broking', 'angelone')).toBe(true)
+    expect(isCompatibleIP('angelbroking', 'angelone')).toBe(true)
 
     render(() => (
       <AccountDetailDrawer
@@ -999,6 +1003,43 @@ describe('AccountDetailDrawer', () => {
       apiKey: 'eQm424m9',
       password: '1206',
       totpSecret: 'OBU7SY4CRFJ34GPQVUBWDPNOZI',
+    })
+  })
+
+  it('create mode, broker=angelone follower: auto-assigns Angel Broking whitelisted IPv6 proxy', async () => {
+    vi.spyOn(api, 'fetchAvailableProxyIPs').mockResolvedValue({
+      ipv4: [],
+      ipv6: [
+        {
+          ipAddress: '2401:c080:2400:16b8:609f:1239:b900:5ff4',
+          ipType: 'ipv6',
+          host: 'dc6-mum-01.algoip.in',
+          port: 443,
+          whitelistedBrokers: 'Angel Broking',
+          validFrom: '',
+          validUntil: '',
+          plan: 'QUARTERLY',
+        },
+      ],
+    })
+
+    render(() => (
+      <AccountDetailDrawer
+        open
+        account={null}
+        groups={[mockGroup]}
+        existingAccounts={[]}
+        onClose={vi.fn()}
+        onCreate={vi.fn()}
+        onSave={vi.fn()}
+      />
+    ))
+
+    await userEvent.selectOptions(screen.getByLabelText('Broker'), 'angelone')
+
+    const ipInput = await screen.findByLabelText(/IP Address/)
+    await vi.waitFor(() => {
+      expect(ipInput).toHaveValue('2401:c080:2400:16b8:609f:1239:b900:5ff4')
     })
   })
 })

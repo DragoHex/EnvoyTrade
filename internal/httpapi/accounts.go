@@ -197,7 +197,8 @@ func (h *handlers) postAccount(w http.ResponseWriter, r *http.Request) {
 	if broker == "kotak" {
 		broker = "kotakneo"
 	}
-	if broker == "angel" || broker == "angel-one" || broker == "angel_one" || broker == "angel one" {
+	if broker == "angel" || broker == "angel-one" || broker == "angel_one" || broker == "angel one" ||
+		broker == "angelbroking" || broker == "angel-broking" || broker == "angel_broking" || broker == "angel broking" {
 		broker = "angelone"
 	}
 	if broker != "kite" && broker != "testbroker" && broker != "dhan" && broker != "kotakneo" && broker != "angelone" {

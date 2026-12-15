@@ -758,6 +758,13 @@ describe('AdminIPsPage', () => {
     expect(editBrokerSelect.value).toBe('Zerodha, TestBroker')
   })
 
+  it('recognizes Angel Broking and AngelOne aliases without duplicating options in getWhitelistedBrokerSelectOptions', async () => {
+    const { getWhitelistedBrokerSelectOptions } = await import('./AdminIPsPage')
+    const opts = getWhitelistedBrokerSelectOptions('Angel Broking')
+    expect(opts.filter((o) => o.value === 'Angel Broking')).toHaveLength(0)
+    expect(opts.some((o) => o.value === 'AngelOne' && o.label === 'Angel One')).toBe(true)
+  })
+
   it('closes bulk ingest modal on Escape key', async () => {
     vi.spyOn(api, 'getAdminProxyIPs').mockResolvedValue(mockIPsResponse)
     renderIPsPage()

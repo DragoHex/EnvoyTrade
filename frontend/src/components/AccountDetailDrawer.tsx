@@ -14,11 +14,23 @@ import { ConfirmActionModal } from './ConfirmActionModal'
 import { isValidIP } from '../utils/ip'
 import { formatAuthError } from '../utils/authError'
 
+const ANGEL_ALIASES = new Set([
+  'angel',
+  'angelone',
+  'angel one',
+  'angel-one',
+  'angel_one',
+  'angelbroking',
+  'angel broking',
+  'angel-broking',
+  'angel_broking',
+])
+
 function normalizeBroker(b: string): string {
   const s = b.toLowerCase().trim()
   if (s === 'kite') return 'zerodha'
   if (s === 'kotakneo' || s === 'kotak neo' || s === 'kotak-neo' || s === 'kotak_neo') return 'kotak'
-  if (s === 'angel' || s === 'angel one' || s === 'angel-one' || s === 'angel_one') return 'angelone'
+  if (ANGEL_ALIASES.has(s)) return 'angelone'
   if (s === 'test_broker') return 'testbroker'
   return s
 }
@@ -27,7 +39,7 @@ function canonicalQuotaBroker(b?: string): string {
   const s = (b || 'kite').toLowerCase().trim()
   if (s === 'zerodha') return 'kite'
   if (s === 'kotak' || s === 'kotak neo' || s === 'kotak-neo' || s === 'kotak_neo') return 'kotakneo'
-  if (s === 'angel' || s === 'angel one' || s === 'angel-one' || s === 'angel_one') return 'angelone'
+  if (ANGEL_ALIASES.has(s)) return 'angelone'
   return s
 }
 
