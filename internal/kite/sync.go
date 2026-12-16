@@ -30,6 +30,10 @@ type accountStatusSetter interface {
 	SetAccountStatus(ctx context.Context, id uuid.UUID, status domain.AccountStatus) error
 }
 
+type casAuthStatusSetter interface {
+	SetAccountAuthStatusIfTokenMatch(ctx context.Context, id uuid.UUID, expectedToken, authStatus, authError string) (bool, error)
+}
+
 // PortfolioSyncer orchestrates login, token verification, and data fetching.
 type PortfolioSyncer struct {
 	Store            PortfolioStore
@@ -130,9 +134,19 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 			}
 		}
 		if loginErr != nil {
-			_ = s.Store.SetAccountAccessToken(ctx, accountID, "", nil, "error", domain.SanitizeAuthError(loginErr.Error()))
-			if setter, ok := s.Store.(accountStatusSetter); ok {
-				_ = setter.SetAccountStatus(ctx, accountID, domain.AccountStatusError)
+			cleanErr := domain.SanitizeAuthError(loginErr.Error())
+			applied := true
+			if cas, ok := s.Store.(casAuthStatusSetter); ok {
+				if okApplied, casErr := cas.SetAccountAuthStatusIfTokenMatch(ctx, accountID, accessToken, "error", cleanErr); casErr == nil {
+					applied = okApplied
+				}
+			} else {
+				_ = s.Store.SetAccountAccessToken(ctx, accountID, "", nil, "error", cleanErr)
+			}
+			if applied {
+				if setter, ok := s.Store.(accountStatusSetter); ok {
+					_ = setter.SetAccountStatus(ctx, accountID, domain.AccountStatusError)
+				}
 			}
 			return fmt.Errorf("headless login: %w", loginErr)
 		}

@@ -63,6 +63,31 @@ func (m *mockSyncStore) SetAccountAccessToken(ctx context.Context, id uuid.UUID,
 	return nil
 }
 
+func (m *mockSyncStore) SetAccountAuthStatusIfTokenMatch(ctx context.Context, id uuid.UUID, expectedToken, authStatus, authError string) (bool, error) {
+	if m.authInfo.AccessToken != expectedToken {
+		return false, nil
+	}
+	m.setTokenCalls = append(m.setTokenCalls, struct {
+		Token      string
+		ExpiresAt  *time.Time
+		AuthStatus string
+		AuthError  string
+	}{
+		Token:      m.authInfo.AccessToken,
+		ExpiresAt:  m.authInfo.TokenExpiresAt,
+		AuthStatus: authStatus,
+		AuthError:  authError,
+	})
+	m.authInfo.AuthStatus = authStatus
+	m.authInfo.AuthError = authError
+	if authStatus == "authenticated" {
+		m.status = domain.AccountStatusActive
+	} else if authStatus == "error" {
+		m.status = domain.AccountStatusError
+	}
+	return true, nil
+}
+
 func (m *mockSyncStore) SyncAccountHoldings(ctx context.Context, accountID uuid.UUID, holdings []domain.HoldingSyncParam) error {
 	m.syncedHoldings = holdings
 	return nil
@@ -398,6 +423,52 @@ func TestSyncAccountPortfolio_LoginFailure_RetriesUpToFiveTimes(t *testing.T) {
 	}
 	if store.status != domain.AccountStatusError {
 		t.Errorf("expected AccountStatusError, got %v", store.status)
+	}
+}
+
+func TestSyncAccountPortfolio_CASRaceProtection(t *testing.T) {
+	ctx := context.Background()
+	accID := uuid.New()
+	encPass, _ := crypto.Encrypt("pass123")
+	encTotp, _ := crypto.Encrypt("JBSWY3DPEHPK3PXP")
+	future := time.Now().Add(12 * time.Hour)
+
+	store := &mockSyncStore{
+		authInfo: domain.AccountAuthInfo{
+			ID:                  accID,
+			BrokerAccountID:     "ZR1234",
+			EncryptedPassword:   encPass,
+			EncryptedTotpSecret: encTotp,
+			AccessToken:         "kite_old",
+			TokenExpiresAt:      &future,
+			AuthStatus:          "authenticated",
+		},
+		status: domain.AccountStatusActive,
+	}
+
+	syncer := &kite.PortfolioSyncer{
+		Store: store,
+		APIFactory: func(apiKey, token string) (kite.API, error) {
+			return &fakeKiteAPI{
+				holdingsErr: errors.New("Incorrect `api_key` or `access_token`."),
+			}, nil
+		},
+		LoginFunc: func(ctx context.Context, userID, password, totpSecret, apiKey, apiSecret string) (string, error) {
+			// Simulate concurrent token paste/update via httpapi while login is in-flight and fails.
+			_ = store.SetAccountAccessToken(ctx, accID, "kite_new", &future, "authenticated", "")
+			store.status = domain.AccountStatusActive
+			return "", errors.New("upstream timeout 504")
+		},
+	}
+
+	if err := syncer.SyncAccountPortfolio(ctx, accID); err == nil {
+		t.Fatal("expected error from failed login")
+	}
+	if store.authInfo.AccessToken != "kite_new" {
+		t.Errorf("AccessToken = %q, want 'kite_new'", store.authInfo.AccessToken)
+	}
+	if store.authInfo.AuthStatus != "authenticated" || store.status != domain.AccountStatusActive {
+		t.Errorf("status clobbered: authStatus=%q status=%v", store.authInfo.AuthStatus, store.status)
 	}
 }
 

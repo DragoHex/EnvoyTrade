@@ -34,6 +34,10 @@ type PortfolioStore interface {
 	ProxyIPByAddress(ctx context.Context, ipAddress string) (domain.ProxyIP, error)
 }
 
+type casAuthStatusSetter interface {
+	SetAccountAuthStatusIfTokenMatch(ctx context.Context, id uuid.UUID, expectedToken, authStatus, authError string) (bool, error)
+}
+
 // PortfolioSyncer orchestrates Kotak Neo account positions, holdings, and limits sync.
 type PortfolioSyncer struct {
 	Store            PortfolioStore
@@ -137,7 +141,7 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 				return s.SyncAccountPortfolio(ctx, accountID) // retry once with renewed credentials
 			}
 		}
-		s.handleSyncFailure(ctx, accountID, err)
+		s.handleSyncFailure(ctx, accountID, authInfo.AccessToken, err)
 		return fmt.Errorf("get positions: %w", translateBrokerError(err))
 	}
 
@@ -179,7 +183,7 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 				return s.SyncAccountPortfolio(ctx, accountID)
 			}
 		}
-		s.handleSyncFailure(ctx, accountID, err)
+		s.handleSyncFailure(ctx, accountID, authInfo.AccessToken, err)
 		return fmt.Errorf("get holdings: %w", translateBrokerError(err))
 	}
 
@@ -220,7 +224,7 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 				return s.SyncAccountPortfolio(ctx, accountID)
 			}
 		}
-		s.handleSyncFailure(ctx, accountID, err)
+		s.handleSyncFailure(ctx, accountID, authInfo.AccessToken, err)
 		return fmt.Errorf("get limits: %w", translateBrokerError(err))
 	}
 
@@ -249,7 +253,11 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 	}
 
 	// Mark account active and authenticated on success
-	_ = s.Store.SetAccountAccessToken(ctx, accountID, authInfo.AccessToken, authInfo.TokenExpiresAt, "authenticated", "")
+	if cas, ok := s.Store.(casAuthStatusSetter); ok {
+		_, _ = cas.SetAccountAuthStatusIfTokenMatch(ctx, accountID, authInfo.AccessToken, "authenticated", "")
+	} else {
+		_ = s.Store.SetAccountAccessToken(ctx, accountID, authInfo.AccessToken, authInfo.TokenExpiresAt, "authenticated", "")
+	}
 
 	return nil
 }
@@ -279,11 +287,15 @@ func isRenewableError(err error) bool {
 	return strings.Contains(msg, "300015")
 }
 
-func (s *PortfolioSyncer) handleSyncFailure(ctx context.Context, accountID uuid.UUID, err error) {
+func (s *PortfolioSyncer) handleSyncFailure(ctx context.Context, accountID uuid.UUID, expectedToken string, err error) {
 	if !isAuthError(err) {
 		// Do not wipe access token or set account status to 'error' on transient 5xx/network/bridge errors
 		return
 	}
 	cleanMsg := domain.SanitizeAuthError(err.Error())
+	if cas, ok := s.Store.(casAuthStatusSetter); ok {
+		_, _ = cas.SetAccountAuthStatusIfTokenMatch(ctx, accountID, expectedToken, "error", cleanMsg)
+		return
+	}
 	_ = s.Store.SetAccountAccessToken(ctx, accountID, "", nil, "error", cleanMsg)
 }
