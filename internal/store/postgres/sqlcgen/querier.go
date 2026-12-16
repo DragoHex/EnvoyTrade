@@ -97,6 +97,7 @@ type Querier interface {
 	SetAccountAPIKey(ctx context.Context, arg SetAccountAPIKeyParams) (int64, error)
 	SetAccountAPISecret(ctx context.Context, arg SetAccountAPISecretParams) (int64, error)
 	SetAccountAccessToken(ctx context.Context, arg SetAccountAccessTokenParams) (int64, error)
+	SetAccountAuthStatusIfTokenMatch(ctx context.Context, arg SetAccountAuthStatusIfTokenMatchParams) (int64, error)
 	SetAccountActive(ctx context.Context, arg SetAccountActiveParams) (int64, error)
 	SetAccountEncryptedCredentials(ctx context.Context, arg SetAccountEncryptedCredentialsParams) (int64, error)
 	SetAccountIPAddress(ctx context.Context, arg SetAccountIPAddressParams) (int64, error)
