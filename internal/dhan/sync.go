@@ -36,6 +36,10 @@ type accountStatusSetter interface {
 	SetAccountStatus(ctx context.Context, id uuid.UUID, status domain.AccountStatus) error
 }
 
+type casAuthStatusSetter interface {
+	SetAccountAuthStatusIfTokenMatch(ctx context.Context, id uuid.UUID, expectedToken, authStatus, authError string) (bool, error)
+}
+
 // PortfolioSyncer orchestrates Dhan account position, holding, and margin sync.
 type PortfolioSyncer struct {
 	Store      PortfolioStore
@@ -154,9 +158,18 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 			if authErrMsg == "" {
 				authErrMsg = "Broker session expired or token invalid"
 			}
-			_ = s.Store.SetAccountAccessToken(ctx, accountID, token, nil, "error", authErrMsg)
-			if setter, ok := s.Store.(accountStatusSetter); ok {
-				_ = setter.SetAccountStatus(ctx, accountID, domain.AccountStatusError)
+			applied := true
+			if cas, ok := s.Store.(casAuthStatusSetter); ok {
+				if okApplied, casErr := cas.SetAccountAuthStatusIfTokenMatch(ctx, accountID, token, "error", authErrMsg); casErr == nil {
+					applied = okApplied
+				}
+			} else {
+				_ = s.Store.SetAccountAccessToken(ctx, accountID, token, nil, "error", authErrMsg)
+			}
+			if applied {
+				if setter, ok := s.Store.(accountStatusSetter); ok {
+					_ = setter.SetAccountStatus(ctx, accountID, domain.AccountStatusError)
+				}
 			}
 		}
 		return err
@@ -253,10 +266,26 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 		exp := domain.NowIST().Add(24 * time.Hour)
 		expiresAt = &exp
 	}
-	if authInfo.AuthStatus != "authenticated" || authInfo.TokenExpiresAt == nil {
+	if authInfo.TokenExpiresAt == nil {
 		_ = s.Store.SetAccountAccessToken(ctx, accountID, token, expiresAt, "authenticated", "")
-	}
-	if setter, ok := s.Store.(accountStatusSetter); ok {
+		if setter, ok := s.Store.(accountStatusSetter); ok {
+			_ = setter.SetAccountStatus(ctx, accountID, domain.AccountStatusActive)
+		}
+	} else if authInfo.AuthStatus != "authenticated" {
+		applied := true
+		if cas, ok := s.Store.(casAuthStatusSetter); ok {
+			if okApplied, casErr := cas.SetAccountAuthStatusIfTokenMatch(ctx, accountID, token, "authenticated", ""); casErr == nil {
+				applied = okApplied
+			}
+		} else {
+			_ = s.Store.SetAccountAccessToken(ctx, accountID, token, expiresAt, "authenticated", "")
+		}
+		if applied {
+			if setter, ok := s.Store.(accountStatusSetter); ok {
+				_ = setter.SetAccountStatus(ctx, accountID, domain.AccountStatusActive)
+			}
+		}
+	} else if setter, ok := s.Store.(accountStatusSetter); ok {
 		_ = setter.SetAccountStatus(ctx, accountID, domain.AccountStatusActive)
 	}
 

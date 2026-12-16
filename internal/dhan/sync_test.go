@@ -34,10 +34,31 @@ func (s *fakeSyncStore) AccountAuthInfo(ctx context.Context, id uuid.UUID) (doma
 }
 
 func (s *fakeSyncStore) SetAccountAccessToken(ctx context.Context, id uuid.UUID, token string, expiresAt *time.Time, authStatus, authError string) error {
+	s.authInfo.AccessToken = token
+	s.authInfo.TokenExpiresAt = expiresAt
+	s.authInfo.AuthStatus = authStatus
+	s.authInfo.AuthError = authError
 	s.statusUpdated = authStatus
 	s.errorUpdated = authError
 	s.expiresAtUpdated = expiresAt
 	return nil
+}
+
+func (s *fakeSyncStore) SetAccountAuthStatusIfTokenMatch(ctx context.Context, id uuid.UUID, expectedToken, authStatus, authError string) (bool, error) {
+	if s.authInfo.AccessToken != expectedToken {
+		return false, nil
+	}
+	s.authInfo.AuthStatus = authStatus
+	s.authInfo.AuthError = authError
+	s.statusUpdated = authStatus
+	s.errorUpdated = authError
+	s.expiresAtUpdated = s.authInfo.TokenExpiresAt
+	if authStatus == "authenticated" {
+		s.accountStatusUpdated = domain.AccountStatusActive
+	} else if authStatus == "error" {
+		s.accountStatusUpdated = domain.AccountStatusError
+	}
+	return true, nil
 }
 
 func (s *fakeSyncStore) SetAccountStatus(ctx context.Context, id uuid.UUID, status domain.AccountStatus) error {
@@ -578,6 +599,102 @@ func TestPortfolioSyncer_SyncAccountPortfolio_MTM(t *testing.T) {
 		}
 		if got := store.syncedMargin.ProductMtm["INTRADAY"]; !got.Equal(want) {
 			t.Errorf("ProductMtm[INTRADAY] = %s, want %s", got, want)
+		}
+	})
+}
+
+type rotatingHoldingsAPI struct {
+	onHoldings func() error
+}
+
+func (r *rotatingHoldingsAPI) GetPositions(ctx context.Context) ([]models.Position, error) {
+	return []models.Position{}, nil
+}
+
+func (r *rotatingHoldingsAPI) GetHoldings(ctx context.Context) ([]models.Holding, error) {
+	if err := r.onHoldings(); err != nil {
+		return nil, err
+	}
+	return []models.Holding{}, nil
+}
+
+func (r *rotatingHoldingsAPI) GetFundLimits(ctx context.Context) (*models.FundLimitResponse, error) {
+	return &models.FundLimitResponse{AvailableBalance: decimal.NewFromInt(1000)}, nil
+}
+
+func TestSyncAccountPortfolio_CASRaceProtection(t *testing.T) {
+	ctx := context.Background()
+	accID := uuid.New()
+	expOld := time.Now().Add(24 * time.Hour)
+	expNew := time.Now().Add(48 * time.Hour)
+
+	t.Run("Positive: concurrent renewal rotates token mid-sync without clobbering T_new or status", func(t *testing.T) {
+		store := &fakeSyncStore{
+			authInfo: domain.AccountAuthInfo{
+				ID:              accID,
+				BrokerAccountID: "1000313245",
+				AccessToken:     "T_old",
+				TokenExpiresAt:  &expOld,
+				AuthStatus:      "authenticated",
+			},
+			accountStatusUpdated: domain.AccountStatusActive,
+		}
+		syncer := &dhan.PortfolioSyncer{
+			Store: store,
+			APIFactory: func(clientID, token string, proxyCfg *dhan.ProxyConfig) (dhan.SyncAPI, error) {
+				return &rotatingHoldingsAPI{
+					onHoldings: func() error {
+						// Simulate dhan_renewer rotating DB to T_new between GetPositions and GetHoldings.
+						_ = store.SetAccountAccessToken(ctx, accID, "T_new", &expNew, "authenticated", "")
+						_ = store.SetAccountStatus(ctx, accID, domain.AccountStatusActive)
+						return errors.New("dhan api error [DH-906] (HTTP 400): Invalid Token")
+					},
+				}, nil
+			},
+		}
+
+		if err := syncer.SyncAccountPortfolio(ctx, accID); err == nil {
+			t.Fatal("expected SyncAccountPortfolio to return error from DH-906")
+		}
+		if store.authInfo.AccessToken != "T_new" {
+			t.Errorf("AccessToken = %q, want 'T_new' (stale sync must not overwrite)", store.authInfo.AccessToken)
+		}
+		if store.authInfo.AuthStatus != "authenticated" {
+			t.Errorf("AuthStatus = %q, want 'authenticated'", store.authInfo.AuthStatus)
+		}
+		if store.accountStatusUpdated != domain.AccountStatusActive {
+			t.Errorf("AccountStatus = %q, want active", store.accountStatusUpdated)
+		}
+	})
+
+	t.Run("Negative: unrotated expired token marks status error via CAS without modifying access_token", func(t *testing.T) {
+		store := &fakeSyncStore{
+			authInfo: domain.AccountAuthInfo{
+				ID:              accID,
+				BrokerAccountID: "1000313245",
+				AccessToken:     "T_old",
+				TokenExpiresAt:  &expOld,
+				AuthStatus:      "authenticated",
+			},
+			accountStatusUpdated: domain.AccountStatusActive,
+		}
+		syncer := &dhan.PortfolioSyncer{
+			Store: store,
+			APIFactory: func(clientID, token string, proxyCfg *dhan.ProxyConfig) (dhan.SyncAPI, error) {
+				return &fakeDhanSyncAPI{
+					err: errors.New("dhan api error [DH-906] (HTTP 400): Invalid Token"),
+				}, nil
+			},
+		}
+
+		if err := syncer.SyncAccountPortfolio(ctx, accID); err == nil {
+			t.Fatal("expected error")
+		}
+		if store.authInfo.AccessToken != "T_old" {
+			t.Errorf("AccessToken = %q, want 'T_old'", store.authInfo.AccessToken)
+		}
+		if store.authInfo.AuthStatus != "error" || store.accountStatusUpdated != domain.AccountStatusError {
+			t.Errorf("got authStatus=%q accountStatus=%q, want error/error", store.authInfo.AuthStatus, store.accountStatusUpdated)
 		}
 	})
 }

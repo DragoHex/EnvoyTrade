@@ -73,6 +73,24 @@ func (m *mockPortfolioStore) SetAccountStatus(ctx context.Context, id uuid.UUID,
 	return nil
 }
 
+func (m *mockPortfolioStore) SetAccountAuthStatusIfTokenMatch(ctx context.Context, id uuid.UUID, expectedToken, authStatus, authError string) (bool, error) {
+	info, ok := m.authInfo[id]
+	if !ok || info.AccessToken != expectedToken {
+		return false, nil
+	}
+	info.AuthStatus = authStatus
+	info.AuthError = authError
+	m.authInfo[id] = info
+	m.authStatus[id] = authStatus
+	m.authError[id] = authError
+	if authStatus == "authenticated" {
+		m.accountStatus[id] = domain.AccountStatusActive
+	} else if authStatus == "error" {
+		m.accountStatus[id] = domain.AccountStatusError
+	}
+	return true, nil
+}
+
 func (m *mockPortfolioStore) SyncAccountHoldings(ctx context.Context, accountID uuid.UUID, holdings []domain.HoldingSyncParam) error {
 	m.holdings[accountID] = holdings
 	return nil
@@ -800,11 +818,87 @@ func TestPortfolioSyncer_Execution(t *testing.T) {
 			t.Fatalf("expected error from auth failure, got nil")
 		}
 
-		if store.tokensUpdated[accID] != "" {
-			t.Errorf("auth failure should clear token, got %q", store.tokensUpdated[accID])
+		if store.authStatus[accID] != "error" {
+			t.Errorf("auth failure should set authStatus=error, got %q", store.authStatus[accID])
 		}
 		if store.accountStatus[accID] != domain.AccountStatusError {
 			t.Errorf("auth failure should set AccountStatusError, got %s", store.accountStatus[accID])
+		}
+	})
+}
+
+func TestSyncAccountPortfolio_CASRaceProtection(t *testing.T) {
+	ctx := context.Background()
+	accID := uuid.New()
+	oldSess, _ := kotak.SerializeTradeSession(&kotak.TradeSessionJSON{Token: "kotak_old", Sid: "s1", BaseURL: "https://gw"})
+	newSess, _ := kotak.SerializeTradeSession(&kotak.TradeSessionJSON{Token: "kotak_new", Sid: "s2", BaseURL: "https://gw"})
+	future := time.Now().Add(12 * time.Hour)
+
+	t.Run("Positive: concurrent renewal rotates session mid-sync without clobbering new session or status", func(t *testing.T) {
+		store := newMockPortfolioStore()
+		store.authInfo[accID] = domain.AccountAuthInfo{
+			ID:             accID,
+			AccessToken:    oldSess,
+			TokenExpiresAt: &future,
+			AuthStatus:     "authenticated",
+		}
+		store.accountStatus[accID] = domain.AccountStatusActive
+
+		syncer := &kotak.PortfolioSyncer{
+			Store: store,
+			APIFactory: func(consumerKey string, sess *kotak.TradeSessionJSON, proxyURL string) (kotak.SyncAPI, error) {
+				return &mockKotakAPI{
+					getPositionsFunc: func(ctx context.Context) ([]models.Position, error) {
+						return []models.Position{}, nil
+					},
+					getHoldingsFunc: func(ctx context.Context) ([]models.Holding, error) {
+						_ = store.SetAccountAccessToken(ctx, accID, newSess, &future, "authenticated", "")
+						return nil, errors.New("401 Unauthorized: invalid token")
+					},
+				}, nil
+			},
+		}
+
+		if err := syncer.SyncAccountPortfolio(ctx, accID); err == nil {
+			t.Fatal("expected error from 401")
+		}
+		if store.authInfo[accID].AccessToken != newSess {
+			t.Errorf("AccessToken was clobbered: got %q, want %q", store.authInfo[accID].AccessToken, newSess)
+		}
+		if store.authStatus[accID] != "authenticated" || store.accountStatus[accID] != domain.AccountStatusActive {
+			t.Errorf("status clobbered: authStatus=%q accountStatus=%q", store.authStatus[accID], store.accountStatus[accID])
+		}
+	})
+
+	t.Run("Negative: unrotated expired session marks error via CAS without wiping access_token", func(t *testing.T) {
+		store := newMockPortfolioStore()
+		store.authInfo[accID] = domain.AccountAuthInfo{
+			ID:             accID,
+			AccessToken:    oldSess,
+			TokenExpiresAt: &future,
+			AuthStatus:     "authenticated",
+		}
+		store.accountStatus[accID] = domain.AccountStatusActive
+
+		syncer := &kotak.PortfolioSyncer{
+			Store: store,
+			APIFactory: func(consumerKey string, sess *kotak.TradeSessionJSON, proxyURL string) (kotak.SyncAPI, error) {
+				return &mockKotakAPI{
+					getPositionsFunc: func(ctx context.Context) ([]models.Position, error) {
+						return nil, errors.New("401 Unauthorized: invalid token")
+					},
+				}, nil
+			},
+		}
+
+		if err := syncer.SyncAccountPortfolio(ctx, accID); err == nil {
+			t.Fatal("expected error")
+		}
+		if store.authInfo[accID].AccessToken != oldSess {
+			t.Errorf("AccessToken = %q, want %q preserved", store.authInfo[accID].AccessToken, oldSess)
+		}
+		if store.authStatus[accID] != "error" || store.accountStatus[accID] != domain.AccountStatusError {
+			t.Errorf("got authStatus=%q accountStatus=%q, want error/error", store.authStatus[accID], store.accountStatus[accID])
 		}
 	})
 }
