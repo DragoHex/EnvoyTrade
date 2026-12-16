@@ -433,6 +433,40 @@ func (q *Queries) SetAccountAccessToken(ctx context.Context, arg SetAccountAcces
 	return result.RowsAffected(), nil
 }
 
+const setAccountAuthStatusIfTokenMatch = `-- name: SetAccountAuthStatusIfTokenMatch :execrows
+UPDATE accounts
+SET auth_status = $3,
+    auth_error = $4,
+    status = CASE
+        WHEN $3 = 'authenticated' THEN 'active'
+        WHEN $3 = 'error' THEN 'error'
+        ELSE status
+    END,
+    updated_at = now()
+WHERE id = $1
+  AND access_token = $2
+`
+
+type SetAccountAuthStatusIfTokenMatchParams struct {
+	ID          uuid.UUID
+	AccessToken string
+	AuthStatus  string
+	AuthError   string
+}
+
+func (q *Queries) SetAccountAuthStatusIfTokenMatch(ctx context.Context, arg SetAccountAuthStatusIfTokenMatchParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setAccountAuthStatusIfTokenMatch,
+		arg.ID,
+		arg.AccessToken,
+		arg.AuthStatus,
+		arg.AuthError,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setAccountActive = `-- name: SetAccountActive :execrows
 UPDATE accounts SET active = $2, updated_at = now() WHERE id = $1
 `

@@ -51,6 +51,19 @@ SET access_token = $2,
     updated_at = now()
 WHERE id = $1;
 
+-- name: SetAccountAuthStatusIfTokenMatch :execrows
+UPDATE accounts
+SET auth_status = $3,
+    auth_error = $4,
+    status = CASE
+        WHEN $3 = 'authenticated' THEN 'active'
+        WHEN $3 = 'error' THEN 'error'
+        ELSE status
+    END,
+    updated_at = now()
+WHERE id = $1
+  AND access_token = $2;
+
 -- name: AccountAuthInfo :one
 SELECT id, role, broker, broker_user_id, api_key, api_secret, ip_address, encrypted_password, encrypted_totp_secret, access_token, token_expires_at, auth_status, auth_error
 FROM accounts WHERE id = $1 AND deleted_at IS NULL;

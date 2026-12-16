@@ -304,3 +304,73 @@ func TestStore_SetAccountAccessToken_SynchronizesAccountStatus(t *testing.T) {
 	}
 }
 
+func TestStore_SetAccountAuthStatusIfTokenMatch(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+
+	accID := uuid.New()
+	if err := store.CreateAccount(ctx, accID, "CAS Account", "follower", "dhan", "DHAN_CAS_01", "key", "secret", "127.0.0.1"); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	exp := time.Now().Add(24 * time.Hour).Truncate(time.Second)
+	if err := store.SetAccountAccessToken(ctx, accID, "token_old", &exp, "authenticated", ""); err != nil {
+		t.Fatalf("SetAccountAccessToken: %v", err)
+	}
+
+	// Positive: matching expectedToken updates auth_status/auth_error/status without touching access_token or token_expires_at.
+	applied, err := store.SetAccountAuthStatusIfTokenMatch(ctx, accID, "token_old", "error", "Broker session expired or token invalid")
+	if err != nil {
+		t.Fatalf("SetAccountAuthStatusIfTokenMatch(positive): %v", err)
+	}
+	if !applied {
+		t.Fatalf("expected applied=true on matching token, got false")
+	}
+	info, err := store.AccountAuthInfo(ctx, accID)
+	if err != nil {
+		t.Fatalf("AccountAuthInfo: %v", err)
+	}
+	if info.AccessToken != "token_old" {
+		t.Errorf("AccessToken = %q, want 'token_old' (must not be overwritten)", info.AccessToken)
+	}
+	if info.TokenExpiresAt == nil {
+		t.Errorf("TokenExpiresAt = nil, want preserved expiry")
+	}
+	if info.AuthStatus != "error" || info.AuthError != "Broker session expired or token invalid" {
+		t.Errorf("got auth=(%q, %q), want ('error', 'Broker session expired or token invalid')", info.AuthStatus, info.AuthError)
+	}
+
+	// Negative: token rotated concurrently to token_new; stale CAS with token_old must NOT apply.
+	newExp := time.Now().Add(48 * time.Hour).Truncate(time.Second)
+	if err := store.SetAccountAccessToken(ctx, accID, "token_new", &newExp, "authenticated", ""); err != nil {
+		t.Fatalf("SetAccountAccessToken(token_new): %v", err)
+	}
+	applied, err = store.SetAccountAuthStatusIfTokenMatch(ctx, accID, "token_old", "error", "stale error")
+	if err != nil {
+		t.Fatalf("SetAccountAuthStatusIfTokenMatch(negative): %v", err)
+	}
+	if applied {
+		t.Fatalf("expected applied=false when token already rotated, got true")
+	}
+	info, err = store.AccountAuthInfo(ctx, accID)
+	if err != nil {
+		t.Fatalf("AccountAuthInfo after stale CAS: %v", err)
+	}
+	if info.AccessToken != "token_new" || info.AuthStatus != "authenticated" || info.AuthError != "" {
+		t.Errorf("stale CAS clobbered state: token=%q authStatus=%q authError=%q", info.AccessToken, info.AuthStatus, info.AuthError)
+	}
+	accs, err := store.Accounts(ctx, []uuid.UUID{accID})
+	if err != nil || len(accs) == 0 {
+		t.Fatalf("Accounts: %v", err)
+	}
+	if accs[0].Status != "ok" {
+		t.Errorf("Account.Status = %q, want 'ok'", accs[0].Status)
+	}
+
+	// Edge: non-existent account ID returns (false, nil).
+	applied, err = store.SetAccountAuthStatusIfTokenMatch(ctx, uuid.New(), "token_new", "error", "missing")
+	if err != nil || applied {
+		t.Errorf("missing account: got (%v, %v), want (false, nil)", applied, err)
+	}
+}
+

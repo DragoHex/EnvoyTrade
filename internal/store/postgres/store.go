@@ -211,6 +211,22 @@ func (s *Store) SetAccountAccessToken(ctx context.Context, id uuid.UUID, token s
 	return nil
 }
 
+// SetAccountAuthStatusIfTokenMatch updates auth_status, auth_error, and status
+// without modifying access_token, and only if the stored access_token still
+// matches expectedToken. Returns applied=false (err=nil) when the token rotated.
+func (s *Store) SetAccountAuthStatusIfTokenMatch(ctx context.Context, id uuid.UUID, expectedToken, authStatus, authError string) (bool, error) {
+	n, err := s.queries.SetAccountAuthStatusIfTokenMatch(ctx, sqlcgen.SetAccountAuthStatusIfTokenMatchParams{
+		ID:          id,
+		AccessToken: expectedToken,
+		AuthStatus:  authStatus,
+		AuthError:   authError,
+	})
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // AccountAuthInfo retrieves an account's authentication details and credentials.
 func (s *Store) AccountAuthInfo(ctx context.Context, id uuid.UUID) (domain.AccountAuthInfo, error) {
 	row, err := s.queries.AccountAuthInfo(ctx, id)
