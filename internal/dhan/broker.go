@@ -213,7 +213,7 @@ func toBrokerOrder(o models.OrderResponse) broker.Order {
 		Exchange:        exchange,
 		Tradingsymbol:   o.TradingSymbol,
 		TransactionType: o.TransactionType,
-		Product:         o.ProductType,
+		Product:         domain.NormalizeProduct(o.ProductType),
 		OrderType:       o.OrderType,
 		Status:          status,
 		StatusMessage:   o.OmsErrorDescription,
@@ -295,7 +295,7 @@ func (b *Broker) GetPositions(ctx context.Context) ([]broker.Position, error) {
 		out = append(out, broker.Position{
 			Exchange:      exchange,
 			Tradingsymbol: p.TradingSymbol,
-			Product:       p.ProductType,
+			Product:       domain.NormalizeProduct(p.ProductType),
 			Quantity:      int(p.NetQty),
 			AveragePrice:  buyAvg,
 			LastPrice:     0,

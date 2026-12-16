@@ -255,3 +255,34 @@ func TestHandler_OrderTimestampPrecedence(t *testing.T) {
 		t.Errorf("OrderTimestamp = %v, want %v (UpdateTime)", masterQueue.published[0].OrderTimestamp, want)
 	}
 }
+
+func TestHandler_NormalizesProduct(t *testing.T) {
+	masterID := uuid.New()
+	masterQueue := &fakePublisher[domain.MasterFill]{}
+	handler := &dhancallback.Handler{
+		Accounts:    fakeAccounts{id: masterID, role: "master"},
+		MasterFills: masterQueue,
+	}
+
+	body, _ := json.Marshal(map[string]any{
+		"dhanClientId":    "1000000001",
+		"orderId":         "DHAN_PB_PROD_1",
+		"orderStatus":     "TRADED",
+		"transactionType": "BUY",
+		"exchangeSegment": "NSE_FNO",
+		"productType":     "MARGIN",
+		"orderType":       "MARKET",
+		"tradingSymbol":   "NIFTY26DEC24000CE",
+		"quantity":        50,
+		"filledQty":       50,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/broker-callback/dhan", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got status %d, want 200", rec.Code)
+	}
+	if len(masterQueue.published) != 1 || masterQueue.published[0].Product != "NRML" {
+		t.Fatalf("published = %+v, want Product=NRML", masterQueue.published)
+	}
+}

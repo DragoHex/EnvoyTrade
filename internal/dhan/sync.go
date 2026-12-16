@@ -81,7 +81,7 @@ type PositionSummary struct {
 }
 
 func normalizeDhanProduct(product string) string {
-	prod := strings.ToUpper(strings.TrimSpace(product))
+	prod := domain.NormalizeProduct(product)
 	if prod == "" {
 		return "NRML"
 	}

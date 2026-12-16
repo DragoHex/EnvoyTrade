@@ -64,7 +64,7 @@ func IsFOOrCommodity(exchange string) bool {
 func FilterFOPositions(positions []kiteconnect.Position) []kiteconnect.Position {
 	out := make([]kiteconnect.Position, 0, len(positions))
 	for _, p := range positions {
-		prod := strings.ToUpper(strings.TrimSpace(p.Product))
+		prod := domain.NormalizeProduct(p.Product)
 		if prod == "CNC" {
 			continue
 		}
@@ -84,7 +84,7 @@ func CalculatePositionMetrics(positions []kiteconnect.Position, margins kiteconn
 
 	foCount := 0
 	for _, p := range positions {
-		prod := strings.ToUpper(strings.TrimSpace(p.Product))
+		prod := domain.NormalizeProduct(p.Product)
 		// Strictly exclude equity holdings (CNC)
 		if prod == "CNC" {
 			continue

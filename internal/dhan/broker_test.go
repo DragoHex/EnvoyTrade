@@ -520,4 +520,28 @@ func TestBroker_GetOrders_OrderTimestampPrecedence(t *testing.T) {
 	if !orders[3].OrderTimestamp.IsZero() {
 		t.Errorf("orders[3].OrderTimestamp = %v, want zero time", orders[3].OrderTimestamp)
 	}
+	if orders[0].Product != "NRML" {
+		t.Errorf("orders[0].Product = %q, want NRML", orders[0].Product)
+	}
+}
+
+func TestBroker_GetPositions_NormalizesProduct(t *testing.T) {
+	api := &fakeDhanAPI{
+		positions: []models.Position{
+			{ExchangeSegment: "NSE_FNO", TradingSymbol: "NIFTY-Dec2026-25900-PE", ProductType: "MARGIN", NetQty: 50},
+			{ExchangeSegment: "NSE_FNO", TradingSymbol: "BANKNIFTY-Dec2026-52000-CE", ProductType: "INTRADAY", NetQty: -30},
+			{ExchangeSegment: "NSE_EQ", TradingSymbol: "RELIANCE", ProductType: "CNC", NetQty: 10},
+		},
+	}
+	b := dhan.NewBroker(api, true, nil)
+	pos, err := b.GetPositions(context.Background())
+	if err != nil {
+		t.Fatalf("GetPositions failed: %v", err)
+	}
+	if len(pos) != 3 {
+		t.Fatalf("got %d positions, want 3", len(pos))
+	}
+	if pos[0].Product != "NRML" || pos[1].Product != "MIS" || pos[2].Product != "CNC" {
+		t.Errorf("got products [%q, %q, %q], want [NRML, MIS, CNC]", pos[0].Product, pos[1].Product, pos[2].Product)
+	}
 }
