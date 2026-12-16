@@ -136,16 +136,7 @@ func mapExchangeToAngel(seg string) string {
 
 // NormalizeProduct converts Angel One ProductType to EnvoyTrade canonical CNC/MIS/NRML.
 func NormalizeProduct(product string) string {
-	switch strings.ToUpper(strings.TrimSpace(product)) {
-	case "DELIVERY", "CNC":
-		return "CNC"
-	case "INTRADAY", "MIS":
-		return "MIS"
-	case "CARRYFORWARD", "MARGIN", "NRML":
-		return "NRML"
-	default:
-		return strings.ToUpper(strings.TrimSpace(product))
-	}
+	return domain.NormalizeProduct(product)
 }
 
 // NormalizeExchange converts Angel One exchange codes to canonical NSE/BSE/NFO/BFO/MCX/CDS.

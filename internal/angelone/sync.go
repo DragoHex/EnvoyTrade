@@ -32,6 +32,10 @@ type PortfolioStore interface {
 	ProxyIPByAddress(ctx context.Context, ipAddress string) (domain.ProxyIP, error)
 }
 
+type casAuthStatusSetter interface {
+	SetAccountAuthStatusIfTokenMatch(ctx context.Context, id uuid.UUID, expectedToken, authStatus, authError, status string) (bool, error)
+}
+
 // PortfolioSyncer orchestrates Angel One positions, holdings, and RMS margin sync.
 type PortfolioSyncer struct {
 	Store            PortfolioStore
@@ -115,6 +119,12 @@ func (s *PortfolioSyncer) syncWithRetry(ctx context.Context, accountID uuid.UUID
 	productMtm := make(map[string]decimal.Decimal)
 	for _, p := range positions {
 		prod := NormalizeProduct(p.ProductType)
+		if prod == "" {
+			prod = "NRML"
+		}
+		if prod == "CNC" {
+			continue
+		}
 		buyPrice := p.AverageBuyPrice()
 		sellPrice := p.AverageSellPrice()
 		realized := p.RealizedPnL()
@@ -225,7 +235,15 @@ func (s *PortfolioSyncer) syncWithRetry(ctx context.Context, accountID uuid.UUID
 		}
 		expiry = &exp
 	}
-	if err := s.Store.SetAccountAccessToken(ctx, accountID, authInfo.AccessToken, expiry, "authenticated", ""); err != nil {
+	if authInfo.AuthStatus != "authenticated" || authInfo.TokenExpiresAt == nil {
+		if err := s.Store.SetAccountAccessToken(ctx, accountID, authInfo.AccessToken, expiry, "authenticated", ""); err != nil {
+			return fmt.Errorf("confirm angelone auth status: %w", err)
+		}
+	} else if cas, ok := s.Store.(casAuthStatusSetter); ok {
+		if _, err := cas.SetAccountAuthStatusIfTokenMatch(ctx, accountID, authInfo.AccessToken, "authenticated", "", string(domain.AccountStatusActive)); err != nil {
+			return fmt.Errorf("confirm angelone auth status: %w", err)
+		}
+	} else if err := s.Store.SetAccountAccessToken(ctx, accountID, authInfo.AccessToken, expiry, "authenticated", ""); err != nil {
 		return fmt.Errorf("confirm angelone auth status: %w", err)
 	}
 
@@ -256,7 +274,12 @@ func (s *PortfolioSyncer) handleQueryError(
 	}
 
 	if IsAuthError(translated) {
-		_ = s.Store.SetAccountAccessToken(ctx, accountID, "", nil, "unauthenticated", domain.SanitizeAuthError(translated.Error()))
+		sanitized := domain.SanitizeAuthError(translated.Error())
+		if cas, ok := s.Store.(casAuthStatusSetter); ok {
+			_, _ = cas.SetAccountAuthStatusIfTokenMatch(ctx, accountID, authInfo.AccessToken, "unauthenticated", sanitized, string(domain.AccountStatusError))
+		} else {
+			_ = s.Store.SetAccountAccessToken(ctx, accountID, authInfo.AccessToken, authInfo.TokenExpiresAt, "unauthenticated", sanitized)
+		}
 	}
 	return fmt.Errorf("%s: %w", op, translated)
 }

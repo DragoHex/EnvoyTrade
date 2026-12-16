@@ -51,6 +51,22 @@ func (f *fakeSyncStore) SyncAccountMargins(ctx context.Context, id uuid.UUID, m 
 	f.margins = &m
 	return nil
 }
+func (f *fakeSyncStore) SetAccountAuthStatusIfTokenMatch(ctx context.Context, id uuid.UUID, expectedToken, authStatus, authError, status string) (bool, error) {
+	if f.saved == nil {
+		f.saved = make(map[uuid.UUID]savedTokenRecord)
+	}
+	rec, ok := f.saved[id]
+	if !ok {
+		rec.token = f.authInfo[id].AccessToken
+	}
+	if rec.token != expectedToken {
+		return false, nil
+	}
+	rec.authStatus = authStatus
+	rec.authError = authError
+	f.saved[id] = rec
+	return true, nil
+}
 
 func TestSync_SuccessWithDecimalHoldingsAndCFPositions(t *testing.T) {
 	accID := uuid.New()
@@ -276,5 +292,58 @@ func TestPooledAngelOneHTTPClient_ReusesTransportAndRejectsInvalidProxy(t *testi
 	// Malformed proxy URL must fail cleanly in sync factory.
 	if _, err := defaultSyncAPIFactory("key-1", &SessionJSON{}, "://bad-proxy", ""); err == nil {
 		t.Errorf("expected error for malformed proxy URL in defaultSyncAPIFactory")
+	}
+}
+
+func TestSyncAccountPortfolio_CASRaceProtection(t *testing.T) {
+	accID := uuid.New()
+	oldRaw := `{"jwtToken":"` + makeTestJWT(t, "A123", time.Now().Add(8*time.Hour).Unix()) + `","refreshToken":"ref","feedToken":"feed","clientCode":"A123"}`
+	newRaw := `{"jwtToken":"` + makeTestJWT(t, "A123", time.Now().Add(12*time.Hour).Unix()) + `","refreshToken":"ref2","feedToken":"feed2","clientCode":"A123"}`
+	future := time.Now().Add(12 * time.Hour)
+
+	store := &fakeSyncStore{
+		fakeRenewerStore: fakeRenewerStore{
+			authInfo: map[uuid.UUID]domain.AccountAuthInfo{
+				accID: {
+					ID:              accID,
+					Broker:          "angelone",
+					BrokerAccountID: "A123",
+					ApiKey:          "key-1",
+					AccessToken:     oldRaw,
+					TokenExpiresAt:  &future,
+					AuthStatus:      "authenticated",
+				},
+			},
+			saved: map[uuid.UUID]savedTokenRecord{
+				accID: {token: oldRaw, authStatus: "authenticated", expiresAt: &future},
+			},
+		},
+	}
+
+	syncer := &PortfolioSyncer{
+		Store: store,
+		APIFactory: func(apiKey string, sess *SessionJSON, proxyURL, publicIP string) (SyncAPI, error) {
+			return &fakeSyncAPI{
+				posFn: func(ctx context.Context) ([]models.Position, error) {
+					// Simulate concurrent renewer rotating the token in DB before this in-flight sync fails with 401.
+					rec := store.saved[accID]
+					rec.token = newRaw
+					rec.authStatus = "authenticated"
+					store.saved[accID] = rec
+					return nil, errors.New("401 unauthorized: Invalid Token")
+				},
+			}, nil
+		},
+	}
+
+	if err := syncer.SyncAccountPortfolio(context.Background(), accID); err == nil {
+		t.Fatalf("expected error on 401")
+	}
+	got := store.saved[accID]
+	if got.token != newRaw {
+		t.Errorf("new token was overwritten! got %q, want %q", got.token, newRaw)
+	}
+	if got.authStatus != "authenticated" {
+		t.Errorf("authStatus = %q, want authenticated (CAS should have skipped stale update)", got.authStatus)
 	}
 }
