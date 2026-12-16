@@ -1,6 +1,7 @@
-import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js'
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from 'solid-js'
 import { Portal } from 'solid-js/web'
 import { ExpandArrowsIcon } from './ExpandArrowsIcon'
+import { normalizeMtmBreakdown } from '../utils/product'
 
 export interface MtmBreakdownPopoverProps {
   totalMtm?: number | string
@@ -88,28 +89,20 @@ export function MtmBreakdownPopover(props: MtmBreakdownPopoverProps) {
     })
   })
 
-  const misVal = () => {
-    const b = props.breakdown || {}
-    return parseNum(b['MIS'] ?? b['mis'])
-  }
+  const normalizedBreakdown = createMemo(() => normalizeMtmBreakdown(props.breakdown))
 
-  const nrmlVal = () => {
-    const b = props.breakdown || {}
-    return parseNum(b['NRML'] ?? b['nrml'])
-  }
+  const misVal = () => normalizedBreakdown()['MIS'] ?? 0
+
+  const nrmlVal = () => normalizedBreakdown()['NRML'] ?? 0
 
   const totalVal = () => parseNum(props.totalMtm)
 
   const otherProducts = () => {
-    const b = props.breakdown || {}
+    const b = normalizedBreakdown()
     const items: { product: string; value: number }[] = []
-    for (const [prod, val] of Object.entries(b)) {
-      const pUpper = prod.toUpperCase()
-      if (pUpper !== 'MIS' && pUpper !== 'NRML' && pUpper !== 'CNC') {
-        const num = parseNum(val)
-        if (num !== 0) {
-          items.push({ product: pUpper, value: num })
-        }
+    for (const [prod, num] of Object.entries(b)) {
+      if (prod !== 'MIS' && prod !== 'NRML' && prod !== 'CNC' && num !== 0) {
+        items.push({ product: prod, value: num })
       }
     }
     return items

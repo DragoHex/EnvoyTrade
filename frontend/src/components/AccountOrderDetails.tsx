@@ -13,6 +13,7 @@ import {
   type AccountOrdersResponse,
 } from '../api'
 import { isOrdersDataEqual } from '../utils/ordersDiff'
+import { normalizeMtmBreakdown, normalizeProductCode } from '../utils/product'
 import { registerSyncSubscriber, triggerSyncNow } from '../utils/syncBus'
 import { formatISTDateTime } from '../utils/time'
 import {
@@ -322,18 +323,12 @@ export function AccountOrderDetails(props: AccountOrderDetailsProps) {
   const effectiveBreakdown = () => {
     const s = store.summary?.mtmBreakdown
     if (s && Object.keys(s).length > 0) {
-      const filtered: Record<string, number> = {}
-      for (const [k, v] of Object.entries(s)) {
-        if (k.toUpperCase() !== 'CNC') {
-          filtered[k.toUpperCase()] = toNumber(v)
-        }
-      }
-      return filtered
+      return normalizeMtmBreakdown(s)
     }
     const b: Record<string, number> = {}
     const allPositions = [...(store.openPositions || []), ...(store.closedPositions || [])]
     for (const p of allPositions) {
-      const prod = (p.product || 'NRML').toUpperCase()
+      const prod = normalizeProductCode(p.product) || 'NRML'
       if (prod === 'CNC') continue
       const mtm = typeof p.mtm === 'number' ? p.mtm : Number(p.mtm) || 0
       b[prod] = (b[prod] || 0) + mtm
