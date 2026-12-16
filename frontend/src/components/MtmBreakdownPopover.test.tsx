@@ -54,6 +54,31 @@ describe('MtmBreakdownPopover', () => {
     expect(screen.queryByText('CNC')).not.toBeInTheDocument()
   })
 
+  it('folds Dhan MARGIN/INTRADAY and Angel One CARRYFORWARD into NRML and MIS without extra rows', async () => {
+    render(() => (
+      <MtmBreakdownPopover
+        totalMtm={1150}
+        breakdown={{
+          MARGIN: 400,
+          NRML: 600,
+          CARRYFORWARD: -100,
+          INTRADAY: 250,
+        }}
+      />
+    ))
+
+    await userEvent.click(screen.getByLabelText('View MTM breakdown'))
+
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(screen.getByText('MIS')).toBeInTheDocument()
+    expect(screen.getByText('₹250.00')).toBeInTheDocument()
+    expect(screen.getByText('NRML')).toBeInTheDocument()
+    expect(screen.getByText('₹900.00')).toBeInTheDocument()
+    expect(screen.queryByText('MARGIN')).not.toBeInTheDocument()
+    expect(screen.queryByText('INTRADAY')).not.toBeInTheDocument()
+    expect(screen.queryByText('CARRYFORWARD')).not.toBeInTheDocument()
+  })
+
   it('closes on Escape key press', async () => {
     render(() => (
       <MtmBreakdownPopover
