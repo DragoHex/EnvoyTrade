@@ -84,6 +84,8 @@ Every broker maintains unique symbol naming conventions, exchange segment identi
 - [ ] **Broker-Native Parameter Mapping**:
   - Map canonical `OrderParams` (Product: `CNC`/`MIS`/`NRML`, OrderType: `MARKET`/`LIMIT`/`SL`/`SL-M`, TransactionType: `BUY`/`SELL`, Tag: `IdempotencyTag`) to broker's native schema.
   - Use `instrument.Cache.ResolveToSecurityID` to resolve native security ID and exchange segment in sub-microsecond time.
+- [ ] **Canonical Inbound Product Normalization (`MIS` / `NRML` / `CNC`)**:
+  - All inbound broker product codes (`GetPositions`, `GetOrders`, `GetOrderHistory`, WebSocket `MasterTicker`, and Postback callbacks) MUST be normalized via `domain.NormalizeProduct` (`INTRADAY`/`INTRA` → `MIS`, `MARGIN`/`CARRYFORWARD`/`NORMAL` → `NRML`, `DELIVERY` → `CNC`) so cross-broker copy trading and UI displays stay uniform.
 - [ ] **Strict Decimal Math**:
   - All prices, trigger prices, quantities, and ratio math must strictly use `shopspring/decimal`. Floating-point math is strictly forbidden.
 
@@ -153,7 +155,7 @@ Every broker maintains unique symbol naming conventions, exchange segment identi
 - [ ] **MTM & P&L Parity (Kite Golden Standard)**:
   - `TotalMtm` and per-position `Mtm` MUST aggregate **both realized and unrealized P&L** across **both open (`Quantity != 0`) and closed (`Quantity == 0`)** F&O/Commodity positions — never unrealized P&L alone.
   - Strictly exclude `CNC` (equity delivery) positions from `SyncAccountPositions`, `TotalMtm`, `RealizedPnl`, `ProductMtm`, and `NetQty`.
-  - Populate `MarginSyncParam.ProductMtm` per normalized product from the same per-position `Mtm` values.
+  - Populate `MarginSyncParam.ProductMtm` and `PositionSyncParam.Product` using canonical `domain.NormalizeProduct` keys (`MIS` / `NRML`, defaulting empty to `NRML`) — never emit raw broker-native labels such as `MARGIN`, `INTRADAY`, or `CARRYFORWARD`.
   - `broker.Position.M2M` returned by `GetPositions(ctx)` MUST include realized + unrealized P&L (matching `PnL`).
   - Cover open, closed, partially closed, mixed gain/loss, `CNC` exclusion, and empty-position cases with unit tests.
 - [ ] **Account State Transition**:
