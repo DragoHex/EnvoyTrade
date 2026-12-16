@@ -148,13 +148,22 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 	metrics := models.CalculatePositionMetrics(kPositions)
 
 	posParams := make([]domain.PositionSyncParam, 0, len(kPositions))
+	productMtm := make(map[string]decimal.Decimal)
 	for _, p := range kPositions {
+		prod := domain.NormalizeProduct(p.Product)
+		if prod == "" {
+			prod = "NRML"
+		}
+		if prod == "CNC" {
+			continue
+		}
 		buyPrice := p.AverageBuyPrice()
 		sellPrice := p.AverageSellPrice()
 		pnl := p.RealizedPnL()
+		productMtm[prod] = productMtm[prod].Add(pnl)
 
 		posParams = append(posParams, domain.PositionSyncParam{
-			Product:      p.Product,
+			Product:      prod,
 			Instrument:   p.TradingSymbol,
 			Quantity:     p.NetQuantity(),
 			BuyPrice:     buyPrice,
@@ -246,6 +255,7 @@ func (s *PortfolioSyncer) SyncAccountPortfolio(ctx context.Context, accountID uu
 		RealizedPnl:     metrics.RealizedPnL,
 		AccountValue:    accountVal,
 		Status:          "online",
+		ProductMtm:      productMtm,
 	}
 
 	if err := s.Store.SyncAccountMargins(ctx, accountID, marginParam); err != nil {

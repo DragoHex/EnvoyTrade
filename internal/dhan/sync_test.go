@@ -409,8 +409,8 @@ func TestPortfolioSyncer_SyncAccountPortfolio_MTM(t *testing.T) {
 		if !store.syncedMargin.RealizedPnl.IsZero() {
 			t.Errorf("RealizedPnl = %s, want 0", store.syncedMargin.RealizedPnl)
 		}
-		if got := store.syncedMargin.ProductMtm["INTRADAY"]; !got.Equal(decimal.NewFromFloat(1250.50)) {
-			t.Errorf("ProductMtm[INTRADAY] = %s, want 1250.50", got)
+		if got := store.syncedMargin.ProductMtm["MIS"]; !got.Equal(decimal.NewFromFloat(1250.50)) {
+			t.Errorf("ProductMtm[MIS] = %s, want 1250.50", got)
 		}
 		if len(store.syncedPos) != 1 || !store.syncedPos[0].Mtm.Equal(decimal.NewFromFloat(1250.50)) {
 			t.Errorf("syncedPos[0].Mtm = %v, want 1250.50", store.syncedPos)
@@ -434,8 +434,8 @@ func TestPortfolioSyncer_SyncAccountPortfolio_MTM(t *testing.T) {
 		if !store.syncedMargin.RealizedPnl.Equal(decimal.NewFromFloat(3200.00)) {
 			t.Errorf("RealizedPnl = %s, want 3200.00", store.syncedMargin.RealizedPnl)
 		}
-		if got := store.syncedMargin.ProductMtm["MARGIN"]; !got.Equal(decimal.NewFromFloat(3200.00)) {
-			t.Errorf("ProductMtm[MARGIN] = %s, want 3200.00", got)
+		if got := store.syncedMargin.ProductMtm["NRML"]; !got.Equal(decimal.NewFromFloat(3200.00)) {
+			t.Errorf("ProductMtm[NRML] = %s, want 3200.00", got)
 		}
 		if len(store.syncedPos) != 1 || !store.syncedPos[0].Mtm.Equal(decimal.NewFromFloat(3200.00)) {
 			t.Errorf("syncedPos[0].Mtm = %v, want 3200.00", store.syncedPos)
@@ -469,11 +469,11 @@ func TestPortfolioSyncer_SyncAccountPortfolio_MTM(t *testing.T) {
 		if store.syncedMargin.NetQty != 75 {
 			t.Errorf("NetQty = %d, want 75", store.syncedMargin.NetQty)
 		}
-		if got := store.syncedMargin.ProductMtm["INTRADAY"]; !got.Equal(decimal.NewFromFloat(3750.00)) {
-			t.Errorf("ProductMtm[INTRADAY] = %s, want 3750.00", got)
+		if got := store.syncedMargin.ProductMtm["MIS"]; !got.Equal(decimal.NewFromFloat(3750.00)) {
+			t.Errorf("ProductMtm[MIS] = %s, want 3750.00", got)
 		}
-		if got := store.syncedMargin.ProductMtm["MARGIN"]; !got.Equal(decimal.NewFromFloat(5000.00)) {
-			t.Errorf("ProductMtm[MARGIN] = %s, want 5000.00", got)
+		if got := store.syncedMargin.ProductMtm["NRML"]; !got.Equal(decimal.NewFromFloat(5000.00)) {
+			t.Errorf("ProductMtm[NRML] = %s, want 5000.00", got)
 		}
 	})
 
@@ -502,8 +502,8 @@ func TestPortfolioSyncer_SyncAccountPortfolio_MTM(t *testing.T) {
 		if !store.syncedMargin.RealizedPnl.Equal(decimal.NewFromFloat(-5000.00)) {
 			t.Errorf("RealizedPnl = %s, want -5000.00", store.syncedMargin.RealizedPnl)
 		}
-		if got := store.syncedMargin.ProductMtm["INTRADAY"]; !got.Equal(decimal.NewFromFloat(-2000.00)) {
-			t.Errorf("ProductMtm[INTRADAY] = %s, want -2000.00", got)
+		if got := store.syncedMargin.ProductMtm["MIS"]; !got.Equal(decimal.NewFromFloat(-2000.00)) {
+			t.Errorf("ProductMtm[MIS] = %s, want -2000.00", got)
 		}
 	})
 
@@ -597,8 +597,11 @@ func TestPortfolioSyncer_SyncAccountPortfolio_MTM(t *testing.T) {
 		if !store.syncedMargin.TotalMtm.Equal(want) {
 			t.Errorf("TotalMtm = %s, want %s", store.syncedMargin.TotalMtm, want)
 		}
-		if got := store.syncedMargin.ProductMtm["INTRADAY"]; !got.Equal(want) {
-			t.Errorf("ProductMtm[INTRADAY] = %s, want %s", got, want)
+		if got := store.syncedMargin.ProductMtm["MIS"]; !got.Equal(want) {
+			t.Errorf("ProductMtm[MIS] = %s, want %s", got, want)
+		}
+		if len(store.syncedPos) != 2 || store.syncedPos[0].Product != "MIS" || store.syncedPos[1].Product != "MIS" {
+			t.Errorf("syncedPos Products = %+v, want MIS", store.syncedPos)
 		}
 	})
 }

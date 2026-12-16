@@ -287,8 +287,8 @@ func TestMasterTicker_ResolvesFnOSymbolAndNormalizesEnums(t *testing.T) {
 	if fill.TransactionType != "SELL" {
 		t.Errorf("TransactionType = %q, want SELL", fill.TransactionType)
 	}
-	if fill.Product != "MARGIN" {
-		t.Errorf("Product = %q, want MARGIN", fill.Product)
+	if fill.Product != "NRML" {
+		t.Errorf("Product = %q, want NRML", fill.Product)
 	}
 	if fill.OrderType != "MARKET" {
 		t.Errorf("OrderType = %q, want MARKET", fill.OrderType)

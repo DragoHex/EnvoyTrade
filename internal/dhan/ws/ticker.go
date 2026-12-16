@@ -463,9 +463,9 @@ func normalizeDhanProduct(product string) string {
 	case "C", "CNC":
 		return "CNC"
 	case "I", "INTRA", "INTRADAY":
-		return "INTRADAY"
+		return "MIS"
 	case "M", "MARGIN":
-		return "MARGIN"
+		return "NRML"
 	case "F", "MTF":
 		return "MTF"
 	case "CO":
@@ -473,7 +473,7 @@ func normalizeDhanProduct(product string) string {
 	case "BO":
 		return "BO"
 	default:
-		return strings.ToUpper(strings.TrimSpace(product))
+		return domain.NormalizeProduct(product)
 	}
 }
 

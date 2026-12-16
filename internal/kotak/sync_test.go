@@ -651,6 +651,9 @@ func TestPortfolioSyncer_Execution(t *testing.T) {
 		if synced[2].BuyQuantity != 325 || synced[2].SellQuantity != 325 {
 			t.Errorf("synced[2] BuyQuantity=%d SellQuantity=%d, want 325, 325", synced[2].BuyQuantity, synced[2].SellQuantity)
 		}
+		if got := store.margins[accID].ProductMtm["NRML"]; !got.Equal(decimal.NewFromFloat(3802.50)) {
+			t.Errorf("ProductMtm[NRML] = %s, want 3802.50", got)
+		}
 	})
 
 	t.Run("Positive: Transient Bridge Error Preserves Token And Status", func(t *testing.T) {
