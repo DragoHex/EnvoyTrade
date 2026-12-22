@@ -3,6 +3,7 @@ import { useNavigate } from '@solidjs/router'
 import { useAuth } from '../context/AuthContext'
 import { SyncIcon } from '../components/icons'
 import { EnvoyLogo } from '../components/EnvoyLogo'
+import { ConsentNotice, CURRENT_CONSENT_VERSION } from '../components/ConsentNotice'
 
 export function LoginPage() {
   const { login, register, isAuthenticated } = useAuth()
@@ -12,6 +13,7 @@ export function LoginPage() {
   const [username, setUsername] = createSignal('')
   const [name, setName] = createSignal('')
   const [password, setPassword] = createSignal('')
+  const [acceptedTerms, setAcceptedTerms] = createSignal(false)
   const [error, setError] = createSignal<string | null>(null)
   const [submitting, setSubmitting] = createSignal(false)
 
@@ -23,12 +25,19 @@ export function LoginPage() {
 
   const toggleMode = () => {
     setError(null)
+    setAcceptedTerms(false)
     setMode((m) => (m === 'login' ? 'register' : 'login'))
   }
 
   const handleSubmit = async (e: Event) => {
     e.preventDefault()
     setError(null)
+
+    if (mode() === 'register' && !acceptedTerms()) {
+      setError('You must accept the Terms of Service and Risk Disclosure.')
+      return
+    }
+
     setSubmitting(true)
 
     try {
@@ -40,6 +49,8 @@ export function LoginPage() {
           username: username().trim(),
           name: name().trim() || undefined,
           password: password(),
+          acceptedTerms: true,
+          consentVersion: CURRENT_CONSENT_VERSION,
         })
       }
       navigate('/', { replace: true })
@@ -185,6 +196,10 @@ export function LoginPage() {
               }}
             />
           </label>
+
+          <Show when={mode() === 'register'}>
+            <ConsentNotice checked={acceptedTerms()} onChange={setAcceptedTerms} />
+          </Show>
 
           <button
             type="submit"

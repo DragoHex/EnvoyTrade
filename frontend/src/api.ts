@@ -13,6 +13,7 @@ export interface User {
   phone?: string
   address?: string
   gstNumber?: string
+  requiresConsent?: boolean
 }
 
 export interface AuthResponse {
@@ -25,6 +26,13 @@ export interface RegisterRequest {
   username: string
   password: string
   name?: string
+  acceptedTerms: boolean
+  consentVersion?: string
+}
+
+export interface AcceptConsentRequest {
+  acceptedTerms: boolean
+  consentVersion?: string
 }
 
 export interface LoginRequest {
@@ -225,6 +233,14 @@ export function logout(): Promise<{ status: string }> {
 
 export function getMe(): Promise<AuthResponse> {
   return apiFetch(`${BASE}/auth/me`).then((r) => json(r))
+}
+
+export function acceptConsent(body: AcceptConsentRequest): Promise<{ user: User }> {
+  return apiFetch(`${BASE}/auth/consent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }).then((r) => json(r))
 }
 
 export function updateProfile(body: UpdateProfileRequest): Promise<{ user: User }> {

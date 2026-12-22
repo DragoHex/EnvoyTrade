@@ -369,6 +369,7 @@ describe('AccountsPage', () => {
       isAuthenticated: () => true,
       login: vi.fn(),
       register: vi.fn(),
+      acceptConsent: vi.fn(),
       logout: vi.fn(),
       refetchUser: vi.fn(),
       updateProfile: vi.fn(),

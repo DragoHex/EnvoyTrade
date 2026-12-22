@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,7 +25,10 @@ type memAuthStore struct {
 	usersByID    map[uuid.UUID]*domain.User
 	usersByEmail map[string]*domain.User
 	usersByName  map[string]*domain.User
-	sessions     map[string]*domain.SessionWithUser
+	sessions         map[string]*domain.SessionWithUser
+	consents         map[uuid.UUID][]domain.UserConsent
+	hasConsentErr    error
+	recordConsentErr error
 }
 
 func newMemAuthStore() *memAuthStore {
@@ -32,6 +37,7 @@ func newMemAuthStore() *memAuthStore {
 		usersByEmail: make(map[string]*domain.User),
 		usersByName:  make(map[string]*domain.User),
 		sessions:     make(map[string]*domain.SessionWithUser),
+		consents:     make(map[uuid.UUID][]domain.UserConsent),
 	}
 }
 
@@ -64,6 +70,54 @@ func (m *memAuthStore) CreateUser(ctx context.Context, id uuid.UUID, email, user
 	m.usersByEmail[lowerEmail] = u
 	m.usersByName[lowerUsername] = u
 	return nil
+}
+
+func (m *memAuthStore) CreateUserWithConsents(ctx context.Context, id uuid.UUID, email, username, name, passwordHash, role string, consents []domain.ConsentRecord) error {
+	if err := m.CreateUser(ctx, id, email, username, name, passwordHash, role); err != nil {
+		return err
+	}
+	return m.RecordUserConsents(ctx, id, email, consents)
+}
+
+func (m *memAuthStore) RecordUserConsents(_ context.Context, userID uuid.UUID, emailSnapshot string, consents []domain.ConsentRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.recordConsentErr != nil {
+		return m.recordConsentErr
+	}
+
+	for _, c := range consents {
+		m.consents[userID] = append(m.consents[userID], domain.UserConsent{
+			ID:              int64(len(m.consents[userID]) + 1),
+			UserID:          &userID,
+			SubjectUserID:   userID,
+			EmailSnapshot:   emailSnapshot,
+			ConsentType:     c.ConsentType,
+			DocumentVersion: c.DocumentVersion,
+			IPAddress:       c.IPAddress,
+			UserAgent:       c.UserAgent,
+			Source:          c.Source,
+			AcceptedAt:      time.Now().UTC(),
+		})
+	}
+	return nil
+}
+
+func (m *memAuthStore) HasCurrentConsent(_ context.Context, userID uuid.UUID, consentType, version string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.hasConsentErr != nil {
+		return false, m.hasConsentErr
+	}
+
+	for _, c := range m.consents[userID] {
+		if c.ConsentType == consentType && c.DocumentVersion == version {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (m *memAuthStore) GetUserByEmail(ctx context.Context, email string) (*domain.User, error) {
@@ -222,6 +276,18 @@ func (f *fullStubStore) CreateUser(ctx context.Context, id uuid.UUID, email, use
 	return f.memAuthStore.CreateUser(ctx, id, email, username, name, passwordHash, role)
 }
 
+func (f *fullStubStore) CreateUserWithConsents(ctx context.Context, id uuid.UUID, email, username, name, passwordHash, role string, consents []domain.ConsentRecord) error {
+	return f.memAuthStore.CreateUserWithConsents(ctx, id, email, username, name, passwordHash, role, consents)
+}
+
+func (f *fullStubStore) RecordUserConsents(ctx context.Context, userID uuid.UUID, emailSnapshot string, consents []domain.ConsentRecord) error {
+	return f.memAuthStore.RecordUserConsents(ctx, userID, emailSnapshot, consents)
+}
+
+func (f *fullStubStore) HasCurrentConsent(ctx context.Context, userID uuid.UUID, consentType, version string) (bool, error) {
+	return f.memAuthStore.HasCurrentConsent(ctx, userID, consentType, version)
+}
+
 func (f *fullStubStore) GetUserByEmail(ctx context.Context, email string) (*domain.User, error) {
 	return f.memAuthStore.GetUserByEmail(ctx, email)
 }
@@ -274,15 +340,18 @@ func TestAuthRegister(t *testing.T) {
 	handler := httpapi.NewRouter(store, &stubActionEngine{})
 
 	t.Run("successful registration creates user and returns 201 with cookie", func(t *testing.T) {
-		body := map[string]string{
-			"email":    "trader@example.com",
-			"username": "trader1",
-			"password": "Password123!",
-			"name":     "Alice Trader",
+		body := map[string]any{
+			"email":         "trader@example.com",
+			"username":      "trader1",
+			"password":      "Password123!",
+			"name":          "Alice Trader",
+			"acceptedTerms": true,
 		}
 		jsonBytes, _ := json.Marshal(body)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(jsonBytes))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Forwarded-For", "203.0.113.77")
+		req.Header.Set("User-Agent", "EnvoyTestBrowser/1.0")
 		rec := httptest.NewRecorder()
 
 		handler.ServeHTTP(rec, req)
@@ -323,10 +392,11 @@ func TestAuthRegister(t *testing.T) {
 	})
 
 	t.Run("duplicate email returns 409 Conflict", func(t *testing.T) {
-		body := map[string]string{
-			"email":    "trader@example.com", // already registered
-			"username": "trader2",
-			"password": "Password123!",
+		body := map[string]any{
+			"email":         "trader@example.com", // already registered
+			"username":      "trader2",
+			"password":      "Password123!",
+			"acceptedTerms": true,
 		}
 		jsonBytes, _ := json.Marshal(body)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(jsonBytes))
@@ -341,10 +411,11 @@ func TestAuthRegister(t *testing.T) {
 	})
 
 	t.Run("duplicate username returns 409 Conflict", func(t *testing.T) {
-		body := map[string]string{
-			"email":    "other@example.com",
-			"username": "trader1", // already registered
-			"password": "Password123!",
+		body := map[string]any{
+			"email":         "other@example.com",
+			"username":      "trader1", // already registered
+			"password":      "Password123!",
+			"acceptedTerms": true,
 		}
 		jsonBytes, _ := json.Marshal(body)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(jsonBytes))
@@ -389,10 +460,11 @@ func TestAuthRegister(t *testing.T) {
 	})
 
 	t.Run("short password returns 400 Bad Request", func(t *testing.T) {
-		body := map[string]string{
-			"email":    "valid@example.com",
-			"username": "validuser",
-			"password": "123", // too short
+		body := map[string]any{
+			"email":         "valid@example.com",
+			"username":      "validuser",
+			"password":      "123", // too short
+			"acceptedTerms": true,
 		}
 		jsonBytes, _ := json.Marshal(body)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(jsonBytes))
@@ -403,6 +475,71 @@ func TestAuthRegister(t *testing.T) {
 
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for short password, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("missing acceptedTerms returns 400 Bad Request", func(t *testing.T) {
+		body := map[string]any{
+			"email":         "noconsent@example.com",
+			"username":      "noconsent",
+			"password":      "Password123!",
+			"acceptedTerms": false,
+		}
+		jsonBytes, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(jsonBytes))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 when acceptedTerms=false, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if _, err := store.GetUserByEmail(context.Background(), "noconsent@example.com"); err != domain.ErrNotFound {
+			t.Fatalf("user should not be created without consent, got err=%v", err)
+		}
+	})
+
+	t.Run("stale consentVersion returns 400 Bad Request", func(t *testing.T) {
+		body := map[string]any{
+			"email":          "stale@example.com",
+			"username":       "staleuser",
+			"password":       "Password123!",
+			"acceptedTerms":  true,
+			"consentVersion": "1999-01-01.v0",
+		}
+		jsonBytes, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(jsonBytes))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for stale consentVersion, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("registration records consent metadata in store", func(t *testing.T) {
+		u, err := store.GetUserByEmail(context.Background(), "trader@example.com")
+		if err != nil {
+			t.Fatalf("GetUserByEmail: %v", err)
+		}
+		consents := store.consents[u.ID]
+		if len(consents) != 1 {
+			t.Fatalf("len(consents) = %d, want 1", len(consents))
+		}
+		if consents[0].DocumentVersion != domain.CurrentTermsAndRiskVersion {
+			t.Errorf("version = %q, want %q", consents[0].DocumentVersion, domain.CurrentTermsAndRiskVersion)
+		}
+		if consents[0].IPAddress != "203.0.113.77" {
+			t.Errorf("IPAddress = %q, want 203.0.113.77", consents[0].IPAddress)
+		}
+		if consents[0].UserAgent != "EnvoyTestBrowser/1.0" {
+			t.Errorf("UserAgent = %q, want EnvoyTestBrowser/1.0", consents[0].UserAgent)
+		}
+		if consents[0].Source != "web_signup" {
+			t.Errorf("Source = %q, want web_signup", consents[0].Source)
 		}
 	})
 }
@@ -653,11 +790,12 @@ func TestSessionLifecycleAndMaxExpiry(t *testing.T) {
 	handler := httpapi.NewRouter(store, &stubActionEngine{})
 
 	// Register a test user
-	regBody, _ := json.Marshal(map[string]string{
-		"email":    "trader.expiry@example.com",
-		"username": "trader_expiry",
-		"password": "Password123!",
-		"name":     "Expiry Tester",
+	regBody, _ := json.Marshal(map[string]any{
+		"email":         "trader.expiry@example.com",
+		"username":      "trader_expiry",
+		"password":      "Password123!",
+		"name":          "Expiry Tester",
+		"acceptedTerms": true,
 	})
 	regReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(regBody))
 	regReq.Header.Set("Content-Type", "application/json")
@@ -808,4 +946,209 @@ func TestSessionLifecycleAndMaxExpiry(t *testing.T) {
 			t.Fatalf("expected 401 for expired session, got %d", rec.Code)
 		}
 	})
+}
+
+func TestAuthConsentGate(t *testing.T) {
+	store := newFullStubStore()
+	handler := httpapi.NewRouter(store, &stubActionEngine{})
+
+	hash, err := auth.HashPassword("Password123!")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	userID := uuid.New()
+	_ = store.CreateUser(context.Background(), userID, "gate@example.com", "gateuser", "Gate User", hash, "user")
+
+	// 1. Login without consent returns requiresConsent=true
+	loginBody, _ := json.Marshal(map[string]string{
+		"email":    "gate@example.com",
+		"password": "Password123!",
+	})
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(loginBody))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status = %d, want 200", loginRec.Code)
+	}
+	var loginResp struct {
+		User struct {
+			RequiresConsent bool `json:"requiresConsent"`
+		} `json:"user"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil {
+		t.Fatalf("decode login: %v", err)
+	}
+	if !loginResp.User.RequiresConsent {
+		t.Fatal("login requiresConsent = false, want true for user without consent")
+	}
+
+	// 2. GET /auth/me returns requiresConsent=true
+	meReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	meReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	meRec := httptest.NewRecorder()
+	handler.ServeHTTP(meRec, meReq)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("me status = %d, want 200", meRec.Code)
+	}
+	var meResp struct {
+		User struct {
+			RequiresConsent bool `json:"requiresConsent"`
+		} `json:"user"`
+	}
+	_ = json.Unmarshal(meRec.Body.Bytes(), &meResp)
+	if !meResp.User.RequiresConsent {
+		t.Fatal("GET /auth/me requiresConsent = false, want true")
+	}
+
+	// 3. Unauthenticated POST /auth/consent returns 401
+	unauthReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/consent", bytes.NewReader([]byte(`{"acceptedTerms":true}`)))
+	unauthReq.Header.Set("Content-Type", "application/json")
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated consent status = %d, want 401", unauthRec.Code)
+	}
+
+	// 4. POST /auth/consent with acceptedTerms=false returns 400
+	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/consent", bytes.NewReader([]byte(`{"acceptedTerms":false}`)))
+	badReq.Header.Set("Content-Type", "application/json")
+	badReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	badRec := httptest.NewRecorder()
+	handler.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("acceptedTerms=false status = %d, want 400", badRec.Code)
+	}
+
+	// 5. POST /auth/consent with acceptedTerms=true records consent & clears requiresConsent
+	okReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/consent", bytes.NewReader([]byte(`{"acceptedTerms":true}`)))
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	okReq.Header.Set("X-Forwarded-For", "198.51.100.22")
+	okReq.Header.Set("User-Agent", "ConsentGateUA/2.0")
+	okRec := httptest.NewRecorder()
+	handler.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("POST /auth/consent status = %d, want 200: %s", okRec.Code, okRec.Body.String())
+	}
+	var consentResp struct {
+		User struct {
+			RequiresConsent bool `json:"requiresConsent"`
+		} `json:"user"`
+	}
+	_ = json.Unmarshal(okRec.Body.Bytes(), &consentResp)
+	if consentResp.User.RequiresConsent {
+		t.Fatal("after POST /auth/consent requiresConsent = true, want false")
+	}
+
+	// 6. Subsequent GET /auth/me returns requiresConsent=false
+	meReq2 := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	meReq2.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	meRec2 := httptest.NewRecorder()
+	handler.ServeHTTP(meRec2, meReq2)
+	var meResp2 struct {
+		User struct {
+			RequiresConsent bool `json:"requiresConsent"`
+		} `json:"user"`
+	}
+	_ = json.Unmarshal(meRec2.Body.Bytes(), &meResp2)
+	if meResp2.User.RequiresConsent {
+		t.Fatal("subsequent GET /auth/me requiresConsent = true, want false")
+	}
+
+	if len(store.consents[userID]) != 1 || store.consents[userID][0].Source != "login_gate" {
+		t.Errorf("recorded consents = %+v, want 1 login_gate row", store.consents[userID])
+	}
+}
+
+func TestConsentFailure_NonBlockingAndRepromptsOnNextCheck(t *testing.T) {
+	store := newFullStubStore()
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	handler := httpapi.NewRouter(store, &stubActionEngine{}, httpapi.WithLogger(logger))
+
+	hash, err := auth.HashPassword("Password123!")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	userID := uuid.New()
+	_ = store.CreateUser(context.Background(), userID, "failconsent@example.com", "failconsent", "Fail Consent", hash, "user")
+
+	// 1. Read failure on HasCurrentConsent must not block login or /auth/me, and must log a warning.
+	store.hasConsentErr = errors.New("db timeout")
+	loginBody, _ := json.Marshal(map[string]string{
+		"email":    "failconsent@example.com",
+		"password": "Password123!",
+	})
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(loginBody))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status = %d, want 200", loginRec.Code)
+	}
+	var loginResp struct {
+		User struct {
+			RequiresConsent bool `json:"requiresConsent"`
+		} `json:"user"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil {
+		t.Fatalf("decode login: %v", err)
+	}
+	if loginResp.User.RequiresConsent {
+		t.Fatal("login requiresConsent = true on DB error, want false (non-blocking)")
+	}
+	if !strings.Contains(logBuf.String(), "failed to check user consent") {
+		t.Fatalf("expected warning log for HasCurrentConsent failure, got %q", logBuf.String())
+	}
+
+	// 2. Once DB recovers, subsequent /auth/me re-prompts.
+	store.hasConsentErr = nil
+	meReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	meReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	meRec := httptest.NewRecorder()
+	handler.ServeHTTP(meRec, meReq)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("me status = %d, want 200", meRec.Code)
+	}
+	var meResp struct {
+		User struct {
+			RequiresConsent bool `json:"requiresConsent"`
+		} `json:"user"`
+	}
+	_ = json.Unmarshal(meRec.Body.Bytes(), &meResp)
+	if !meResp.User.RequiresConsent {
+		t.Fatal("GET /auth/me after DB recovery requiresConsent = false, want true")
+	}
+
+	// 3. Write failure on RecordUserConsents logs a warning, returns 500, and keeps requiresConsent=true on next /auth/me.
+	logBuf.Reset()
+	store.recordConsentErr = errors.New("write failed")
+	consentReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/consent", bytes.NewReader([]byte(`{"acceptedTerms":true}`)))
+	consentReq.Header.Set("Content-Type", "application/json")
+	consentReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	consentRec := httptest.NewRecorder()
+	handler.ServeHTTP(consentRec, consentReq)
+	if consentRec.Code != http.StatusInternalServerError {
+		t.Fatalf("POST /auth/consent status = %d, want 500", consentRec.Code)
+	}
+	if !strings.Contains(logBuf.String(), "failed to record user consent") {
+		t.Fatalf("expected warning log for RecordUserConsents failure, got %q", logBuf.String())
+	}
+
+	meRec2 := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	meRec2.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	meW2 := httptest.NewRecorder()
+	handler.ServeHTTP(meW2, meRec2)
+	var meResp2 struct {
+		User struct {
+			RequiresConsent bool `json:"requiresConsent"`
+		} `json:"user"`
+	}
+	_ = json.Unmarshal(meW2.Body.Bytes(), &meResp2)
+	if !meResp2.User.RequiresConsent {
+		t.Fatal("GET /auth/me after failed consent write requiresConsent = false, want true")
+	}
 }

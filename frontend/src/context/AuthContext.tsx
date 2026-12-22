@@ -15,6 +15,7 @@ export interface AuthContextValue {
   isAuthenticated: Accessor<boolean>
   login: (req: api.LoginRequest) => Promise<void>
   register: (req: api.RegisterRequest) => Promise<void>
+  acceptConsent: (req: api.AcceptConsentRequest) => Promise<void>
   logout: () => Promise<void>
   refetchUser: () => Promise<void>
   updateProfile: (req: api.UpdateProfileRequest) => Promise<api.User>
@@ -62,6 +63,18 @@ export function AuthProvider(props: { children: JSX.Element }) {
     setUser(res.user)
   }
 
+  const acceptConsent = async (req: api.AcceptConsentRequest) => {
+    try {
+      const res = await api.acceptConsent(req)
+      setUser(res.user)
+    } catch {
+      // Do not block the current session on consent persistence/network failure.
+      // Leaving user_consents unwritten ensures /auth/me and /auth/login re-prompt
+      // on the next page reload or login.
+      setUser((prev) => (prev ? { ...prev, requiresConsent: false } : prev))
+    }
+  }
+
   const logout = async () => {
     try {
       await api.logout()
@@ -86,6 +99,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
     isAuthenticated,
     login,
     register,
+    acceptConsent,
     logout,
     refetchUser: checkAuth,
     updateProfile,

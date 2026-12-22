@@ -30,6 +30,9 @@ var initSchema string
 //go:embed migrations/0002_follower_orders_broker_order_id_idx.sql
 var followerOrdersBrokerOrderIDIdxSchema string
 
+//go:embed migrations/0003_user_consents.sql
+var userConsentsSchema string
+
 const uniqueViolation = "23505"
 const foreignKeyViolation = "23503"
 
@@ -95,6 +98,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return fmt.Errorf("0002_follower_orders_broker_order_id_idx: %w", err)
 	}
 
+	if _, err := s.pool.Exec(ctx, userConsentsSchema); err != nil {
+		return fmt.Errorf("0003_user_consents: %w", err)
+	}
+
 	return nil
 }
 
@@ -142,6 +149,7 @@ func (s *Store) CreateAccountWithCredentials(ctx context.Context, id uuid.UUID, 
 			IpAddress:           ipAddress,
 			EncryptedPassword:   encPassword,
 			EncryptedTotpSecret: encTotpSecret,
+			UserID:              userID,
 		})
 		if isIPUniqueViolation(err) {
 			return uuid.Nil, domain.ErrIPAlreadyAssigned

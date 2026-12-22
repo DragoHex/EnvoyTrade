@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -29,6 +30,126 @@ func (s *Store) CreateUser(ctx context.Context, id uuid.UUID, email, username, n
 		return domain.ErrDuplicate
 	}
 	return err
+}
+
+// CreateUserWithConsents atomically creates a user and records their initial consent rows.
+func (s *Store) CreateUserWithConsents(ctx context.Context, id uuid.UUID, email, username, name, passwordHash, role string, consents []domain.ConsentRecord) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin create user tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := s.queries.WithTx(tx).CreateUser(ctx, sqlcgen.CreateUserParams{
+		ID:           id,
+		Email:        email,
+		Username:     username,
+		Name:         name,
+		PasswordHash: passwordHash,
+		Role:         role,
+	}); err != nil {
+		if isUniqueViolation(err) {
+			return domain.ErrDuplicate
+		}
+		return fmt.Errorf("insert user: %w", err)
+	}
+
+	if err := insertConsentsTx(ctx, tx, id, email, consents); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit create user tx: %w", err)
+	}
+	return nil
+}
+
+// RecordUserConsents appends immutable consent records for an existing user.
+func (s *Store) RecordUserConsents(ctx context.Context, userID uuid.UUID, emailSnapshot string, consents []domain.ConsentRecord) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin record consents tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := insertConsentsTx(ctx, tx, userID, emailSnapshot, consents); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit record consents tx: %w", err)
+	}
+	return nil
+}
+
+func insertConsentsTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, emailSnapshot string, consents []domain.ConsentRecord) error {
+	const q = `
+INSERT INTO user_consents (
+	user_id, subject_user_id, email_snapshot, consent_type, document_version, ip_address, user_agent, source
+) VALUES ($1, $1, $2, $3, $4, $5, $6, $7);`
+	for _, c := range consents {
+		source := c.Source
+		if source == "" {
+			source = "web_signup"
+		}
+		if _, err := tx.Exec(ctx, q, userID, emailSnapshot, c.ConsentType, c.DocumentVersion, c.IPAddress, c.UserAgent, source); err != nil {
+			return fmt.Errorf("insert user_consent (%s): %w", c.ConsentType, err)
+		}
+	}
+	return nil
+}
+
+// HasCurrentConsent reports whether userID has an accepted consent row matching consentType and version.
+func (s *Store) HasCurrentConsent(ctx context.Context, userID uuid.UUID, consentType, version string) (bool, error) {
+	const q = `
+SELECT EXISTS (
+	SELECT 1 FROM user_consents
+	WHERE user_id = $1 AND consent_type = $2 AND document_version = $3
+);`
+	var exists bool
+	if err := s.pool.QueryRow(ctx, q, userID, consentType, version).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check user consent: %w", err)
+	}
+	return exists, nil
+}
+
+// ListUserConsents returns all consent records for userID ordered newest-first.
+func (s *Store) ListUserConsents(ctx context.Context, userID uuid.UUID) ([]domain.UserConsent, error) {
+	const q = `
+SELECT id, user_id, subject_user_id, email_snapshot, consent_type, document_version, ip_address, user_agent, source, accepted_at
+FROM user_consents
+WHERE user_id = $1
+ORDER BY accepted_at DESC, id DESC;`
+	rows, err := s.pool.Query(ctx, q, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list user consents: %w", err)
+	}
+	defer rows.Close()
+
+	var out []domain.UserConsent
+	for rows.Next() {
+		var c domain.UserConsent
+		var acceptedAt pgtype.Timestamptz
+		if err := rows.Scan(
+			&c.ID,
+			&c.UserID,
+			&c.SubjectUserID,
+			&c.EmailSnapshot,
+			&c.ConsentType,
+			&c.DocumentVersion,
+			&c.IPAddress,
+			&c.UserAgent,
+			&c.Source,
+			&acceptedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan user consent: %w", err)
+		}
+		if acceptedAt.Valid {
+			c.AcceptedAt = acceptedAt.Time.In(domain.IST)
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 // GetUserByEmail finds a user by their email address (case-insensitive).

@@ -222,6 +222,7 @@ func NewRouter(store Store, actionEngine Engine, opts ...Option) http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/login", h.postLogin)
 	mux.HandleFunc("POST /api/v1/auth/logout", h.postLogout)
 	mux.HandleFunc("GET /api/v1/auth/me", h.getMe)
+	mux.HandleFunc("POST /api/v1/auth/consent", h.postConsent)
 	mux.HandleFunc("PUT /api/v1/user/profile", h.putUserProfile)
 	mux.HandleFunc("POST /api/v1/user/password", h.postUserPassword)
 

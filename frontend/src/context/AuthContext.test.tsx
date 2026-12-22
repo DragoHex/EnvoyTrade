@@ -4,13 +4,14 @@ import { AuthProvider, useAuth } from './AuthContext'
 import * as api from '../api'
 
 function TestConsumer() {
-  const { user, isAuthenticated, isLoading, login, register, logout, updateProfile, updatePassword } = useAuth()
+  const { user, isAuthenticated, isLoading, login, register, acceptConsent, refetchUser, logout, updateProfile, updatePassword } = useAuth()
   return (
     <div>
       <div data-testid="loading">{isLoading() ? 'loading' : 'ready'}</div>
       <div data-testid="auth-state">{isAuthenticated() ? 'authenticated' : 'unauthenticated'}</div>
       <div data-testid="user-email">{user()?.email ?? 'none'}</div>
       <div data-testid="user-phone">{user()?.phone ?? 'none'}</div>
+      <div data-testid="requires-consent">{user()?.requiresConsent ? 'true' : 'false'}</div>
       <button
         onClick={() =>
           login({ email: 'alice@example.com', password: 'password123' })
@@ -25,12 +26,21 @@ function TestConsumer() {
             username: 'bob',
             password: 'password123',
             name: 'Bob',
+            acceptedTerms: true,
           })
         }
       >
         Trigger Register
       </button>
       <button onClick={() => logout()}>Trigger Logout</button>
+      <button
+        onClick={() =>
+          acceptConsent({ acceptedTerms: true, consentVersion: '2026-12-22.v1' })
+        }
+      >
+        Trigger Accept Consent
+      </button>
+      <button onClick={() => refetchUser()}>Trigger Refetch User</button>
       <button
         onClick={() =>
           updateProfile({
@@ -228,5 +238,64 @@ describe('AuthContext', () => {
       oldPassword: 'oldPassword123',
       newPassword: 'newPassword123',
     })
+  })
+
+  it('acceptConsent clears requiresConsent on success', async () => {
+    const fakeUser: api.User = {
+      id: 'u-1',
+      email: 'alice@example.com',
+      username: 'alice',
+      name: 'Alice Smith',
+      role: 'user',
+      requiresConsent: true,
+    }
+    vi.spyOn(api, 'getMe').mockResolvedValue({ user: fakeUser })
+    vi.spyOn(api, 'acceptConsent').mockResolvedValue({
+      user: { ...fakeUser, requiresConsent: false },
+    })
+
+    render(() => (
+      <AuthProvider>
+        <TestConsumer />
+      </AuthProvider>
+    ))
+
+    expect(await screen.findByText('alice@example.com')).toBeInTheDocument()
+    expect(screen.getByTestId('requires-consent')).toHaveTextContent('true')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Trigger Accept Consent' }))
+
+    expect(await screen.findByTestId('requires-consent')).toHaveTextContent('false')
+  })
+
+  it('acceptConsent failure unblocks current session and re-prompts on subsequent reload', async () => {
+    const fakeUser: api.User = {
+      id: 'u-1',
+      email: 'alice@example.com',
+      username: 'alice',
+      name: 'Alice Smith',
+      role: 'user',
+      requiresConsent: true,
+    }
+    vi.spyOn(api, 'getMe').mockResolvedValue({ user: fakeUser })
+    vi.spyOn(api, 'acceptConsent').mockRejectedValue(new Error('failed to record consent'))
+
+    render(() => (
+      <AuthProvider>
+        <TestConsumer />
+      </AuthProvider>
+    ))
+
+    expect(await screen.findByText('alice@example.com')).toBeInTheDocument()
+    expect(screen.getByTestId('requires-consent')).toHaveTextContent('true')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Trigger Accept Consent' }))
+
+    // Unblocked in current session without persisting
+    expect(await screen.findByTestId('requires-consent')).toHaveTextContent('false')
+
+    // Simulated page reload / refetchUser still gets requiresConsent: true from backend
+    fireEvent.click(screen.getByRole('button', { name: 'Trigger Refetch User' }))
+    expect(await screen.findByTestId('requires-consent')).toHaveTextContent('true')
   })
 })
