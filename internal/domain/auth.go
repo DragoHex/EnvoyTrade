@@ -14,6 +14,35 @@ const (
 	RoleUser  = "user"
 )
 
+// Consent types and current policy versions.
+const (
+	ConsentTypeTermsAndRisk    = "terms_and_risk"
+	CurrentTermsAndRiskVersion = "2026-12-22.v1"
+)
+
+// UserConsent represents an immutable, versioned consent acceptance record.
+type UserConsent struct {
+	ID              int64      `json:"id"`
+	UserID          *uuid.UUID `json:"userId,omitempty"`
+	SubjectUserID   uuid.UUID  `json:"subjectUserId"`
+	EmailSnapshot   string     `json:"emailSnapshot"`
+	ConsentType     string     `json:"consentType"`
+	DocumentVersion string     `json:"documentVersion"`
+	IPAddress       string     `json:"ipAddress"`
+	UserAgent       string     `json:"userAgent"`
+	Source          string     `json:"source"`
+	AcceptedAt      time.Time  `json:"acceptedAt"`
+}
+
+// ConsentRecord captures the consent payload to persist for a user.
+type ConsentRecord struct {
+	ConsentType     string
+	DocumentVersion string
+	IPAddress       string
+	UserAgent       string
+	Source          string
+}
+
 // Sentinel errors for user quota management.
 var (
 	ErrAccountQuotaExceeded       = errors.New("domain: account quota exceeded")

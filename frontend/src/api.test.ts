@@ -4,6 +4,7 @@ import {
   login,
   logout,
   getMe,
+  acceptConsent,
   updateProfile,
   updatePassword,
   getGroups,
@@ -95,6 +96,8 @@ describe('api client', () => {
       username: 'newtrader',
       name: 'New Trader',
       password: 'password123',
+      acceptedTerms: true,
+      consentVersion: '2026-12-22.v1',
     })
 
     expect(result.user).toEqual(fakeUser)
@@ -103,6 +106,42 @@ describe('api client', () => {
     expect(url).toBe('/api/v1/auth/register')
     expect(init.method).toBe('POST')
     expect(init.credentials).toBe('include')
+    expect(JSON.parse(init.body)).toMatchObject({
+      acceptedTerms: true,
+      consentVersion: '2026-12-22.v1',
+    })
+  })
+
+  it('acceptConsent sends POST /api/v1/auth/consent and returns updated user', async () => {
+    const fakeUser = {
+      id: 'u-456',
+      email: 'new@example.com',
+      username: 'newtrader',
+      name: 'New Trader',
+      role: 'user',
+      requiresConsent: false,
+    }
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ user: fakeUser }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+
+    const result = await acceptConsent({
+      acceptedTerms: true,
+      consentVersion: '2026-12-22.v1',
+    })
+
+    expect(result.user).toEqual(fakeUser)
+    const [url, init] = (globalThis.fetch as any).mock.calls[0]
+    expect(url).toBe('/api/v1/auth/consent')
+    expect(init.method).toBe('POST')
+    expect(init.credentials).toBe('include')
+    expect(JSON.parse(init.body)).toEqual({
+      acceptedTerms: true,
+      consentVersion: '2026-12-22.v1',
+    })
   })
 
   it('logout sends POST /api/v1/auth/logout', async () => {

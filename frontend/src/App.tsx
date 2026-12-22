@@ -19,6 +19,7 @@ import { AdminUserAccountsPage } from './pages/admin/AdminUserAccountsPage'
 import { getKillSwitchStatus, type KillSwitchStatus } from './api'
 import { LogoutIcon } from './components/icons'
 import { EnvoyLogo } from './components/EnvoyLogo'
+import { ConsentGateModal } from './components/ConsentGateModal'
 import './theme.css'
 import './order-details.css'
 
@@ -197,6 +198,9 @@ function TopNav(props: { children?: JSX.Element }) {
             </span>
           </div>
         </div>
+      </Show>
+      <Show when={isAuthenticated() && user()?.requiresConsent}>
+        <ConsentGateModal />
       </Show>
       {props.children}
     </>

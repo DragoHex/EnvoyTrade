@@ -8,6 +8,7 @@ import * as SolidRouter from '@solidjs/router'
 describe('LoginPage', () => {
   const mockLogin = vi.fn()
   const mockRegister = vi.fn()
+  const mockAcceptConsent = vi.fn()
   const mockNavigate = vi.fn()
 
   const renderLogin = () =>
@@ -27,6 +28,7 @@ describe('LoginPage', () => {
       isAuthenticated: () => false,
       login: mockLogin,
       register: mockRegister,
+      acceptConsent: mockAcceptConsent,
       logout: vi.fn(),
       refetchUser: vi.fn(),
       updateProfile: vi.fn(),
@@ -108,6 +110,10 @@ describe('LoginPage', () => {
     fireEvent.input(screen.getByLabelText(/full name/i), { target: { value: 'Bob Trader' } })
     fireEvent.input(screen.getByLabelText(/^password/i), { target: { value: 'securepwd123' } })
 
+    const consentCheckbox = screen.getByRole('checkbox') as HTMLInputElement
+    expect(consentCheckbox.checked).toBe(false)
+    fireEvent.click(consentCheckbox)
+
     fireEvent.click(screen.getByRole('button', { name: 'Create Account' }))
 
     await waitFor(() => {
@@ -116,9 +122,33 @@ describe('LoginPage', () => {
         username: 'bobtrader',
         name: 'Bob Trader',
         password: 'securepwd123',
+        acceptedTerms: true,
+        consentVersion: '2026-12-22.v1',
       })
       expect(mockNavigate).toHaveBeenCalledWith('/', { replace: true })
     })
+  })
+
+  it('blocks registration if consent checkbox is unchecked and can expand full Terms & Risk Disclosure', async () => {
+    renderLogin()
+
+    fireEvent.click(screen.getByRole('button', { name: /create an account|create account/i }))
+
+    fireEvent.input(screen.getByLabelText(/email/i), { target: { value: 'bob@example.com' } })
+    fireEvent.input(screen.getByLabelText(/username/i), { target: { value: 'bobtrader' } })
+    fireEvent.input(screen.getByLabelText(/^password/i), { target: { value: 'securepwd123' } })
+
+    // Full T&C is collapsed by default
+    expect(screen.queryByText(/Waiver of Exchange Investor Grievance Recourse/i)).not.toBeInTheDocument()
+
+    // Expand full T&C
+    fireEvent.click(screen.getByRole('button', { name: /read full terms/i }))
+    expect(screen.getByText(/Waiver of Exchange Investor Grievance Recourse/i)).toBeInTheDocument()
+
+    // Submit without checking consent box
+    fireEvent.click(screen.getByRole('button', { name: 'Create Account' }))
+    expect(mockRegister).not.toHaveBeenCalled()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/accept the Terms of Service/i)
   })
 
   it('redirects to / if user is already authenticated', async () => {
@@ -134,6 +164,7 @@ describe('LoginPage', () => {
       isAuthenticated: () => true,
       login: mockLogin,
       register: mockRegister,
+      acceptConsent: mockAcceptConsent,
       logout: vi.fn(),
       refetchUser: vi.fn(),
       updateProfile: vi.fn(),

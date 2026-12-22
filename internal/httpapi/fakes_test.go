@@ -437,6 +437,18 @@ func (s *stubStore) CreateUser(_ context.Context, _ uuid.UUID, _, _, _, _, _ str
 	return nil
 }
 
+func (s *stubStore) CreateUserWithConsents(_ context.Context, _ uuid.UUID, _, _, _, _, _ string, _ []domain.ConsentRecord) error {
+	return nil
+}
+
+func (s *stubStore) RecordUserConsents(_ context.Context, _ uuid.UUID, _ string, _ []domain.ConsentRecord) error {
+	return nil
+}
+
+func (s *stubStore) HasCurrentConsent(_ context.Context, _ uuid.UUID, _, _ string) (bool, error) {
+	return true, nil
+}
+
 func (s *stubStore) GetUserByEmail(_ context.Context, _ string) (*domain.User, error) {
 	return nil, domain.ErrNotFound
 }

@@ -3246,3 +3246,180 @@ func TestDeleteUser_AlreadySoftDeletedAccount(t *testing.T) {
 	}
 }
 
+func TestCreateUserWithConsents_PersistsUserAndConsent(t *testing.T) {
+	s, _ := newTestStoreWithPool(t)
+	ctx := context.Background()
+
+	uID := uuid.New()
+	consents := []domain.ConsentRecord{
+		{
+			ConsentType:     domain.ConsentTypeTermsAndRisk,
+			DocumentVersion: domain.CurrentTermsAndRiskVersion,
+			IPAddress:       "203.0.113.42",
+			UserAgent:       "Mozilla/5.0 TestAgent",
+			Source:          "web_signup",
+		},
+	}
+
+	if err := s.CreateUserWithConsents(ctx, uID, "consent1@example.com", "consent1", "Consent One", "hash", "user", consents); err != nil {
+		t.Fatalf("CreateUserWithConsents: %v", err)
+	}
+
+	hasCurrent, err := s.HasCurrentConsent(ctx, uID, domain.ConsentTypeTermsAndRisk, domain.CurrentTermsAndRiskVersion)
+	if err != nil {
+		t.Fatalf("HasCurrentConsent: %v", err)
+	}
+	if !hasCurrent {
+		t.Fatal("HasCurrentConsent = false, want true")
+	}
+
+	hasNewer, err := s.HasCurrentConsent(ctx, uID, domain.ConsentTypeTermsAndRisk, "2099-01-01.v2")
+	if err != nil {
+		t.Fatalf("HasCurrentConsent(newer): %v", err)
+	}
+	if hasNewer {
+		t.Fatal("HasCurrentConsent(newer) = true, want false")
+	}
+
+	list, err := s.ListUserConsents(ctx, uID)
+	if err != nil {
+		t.Fatalf("ListUserConsents: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("len(ListUserConsents) = %d, want 1", len(list))
+	}
+	c := list[0]
+	if c.UserID == nil || *c.UserID != uID {
+		t.Errorf("UserID = %v, want %v", c.UserID, uID)
+	}
+	if c.SubjectUserID != uID {
+		t.Errorf("SubjectUserID = %v, want %v", c.SubjectUserID, uID)
+	}
+	if c.EmailSnapshot != "consent1@example.com" {
+		t.Errorf("EmailSnapshot = %q, want consent1@example.com", c.EmailSnapshot)
+	}
+	if c.IPAddress != "203.0.113.42" || c.UserAgent != "Mozilla/5.0 TestAgent" || c.Source != "web_signup" {
+		t.Errorf("metadata mismatch: %+v", c)
+	}
+}
+
+func TestCreateUserWithConsents_DuplicateRollsBackConsent(t *testing.T) {
+	s, pool := newTestStoreWithPool(t)
+	ctx := context.Background()
+
+	u1 := uuid.New()
+	if err := s.CreateUser(ctx, u1, "dupconsent@example.com", "dupuser1", "Dup", "hash", "user"); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	u2 := uuid.New()
+	consents := []domain.ConsentRecord{
+		{
+			ConsentType:     domain.ConsentTypeTermsAndRisk,
+			DocumentVersion: domain.CurrentTermsAndRiskVersion,
+			IPAddress:       "203.0.113.99",
+			UserAgent:       "TestAgent",
+			Source:          "web_signup",
+		},
+	}
+	err := s.CreateUserWithConsents(ctx, u2, "dupconsent@example.com", "dupuser2", "Dup2", "hash", "user", consents)
+	if !errors.Is(err, domain.ErrDuplicate) {
+		t.Fatalf("CreateUserWithConsents duplicate err = %v, want ErrDuplicate", err)
+	}
+
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM user_consents WHERE subject_user_id = $1`, u2).Scan(&count); err != nil {
+		t.Fatalf("count user_consents: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("orphaned user_consents count = %d, want 0", count)
+	}
+}
+
+func TestDeleteUser_PreservesConsentAuditWithNullUserID(t *testing.T) {
+	s, pool := newTestStoreWithPool(t)
+	ctx := context.Background()
+
+	uID := uuid.New()
+	consents := []domain.ConsentRecord{
+		{
+			ConsentType:     domain.ConsentTypeTermsAndRisk,
+			DocumentVersion: domain.CurrentTermsAndRiskVersion,
+			IPAddress:       "198.51.100.10",
+			UserAgent:       "Safari/17",
+			Source:          "web_signup",
+		},
+	}
+	if err := s.CreateUserWithConsents(ctx, uID, "keepaudit@example.com", "keepaudit", "Keep Audit", "hash", "user", consents); err != nil {
+		t.Fatalf("CreateUserWithConsents: %v", err)
+	}
+
+	if _, err := s.DeleteUser(ctx, uID); err != nil {
+		t.Fatalf("DeleteUser: %v", err)
+	}
+
+	var (
+		gotUserID   *uuid.UUID
+		gotSubject  uuid.UUID
+		gotEmail    string
+		gotVersion  string
+	)
+	if err := pool.QueryRow(ctx, `
+		SELECT user_id, subject_user_id, email_snapshot, document_version
+		FROM user_consents
+		WHERE subject_user_id = $1
+	`, uID).Scan(&gotUserID, &gotSubject, &gotEmail, &gotVersion); err != nil {
+		t.Fatalf("query preserved user_consents: %v", err)
+	}
+	if gotUserID != nil {
+		t.Errorf("user_id = %v, want nil after DeleteUser", gotUserID)
+	}
+	if gotSubject != uID || gotEmail != "keepaudit@example.com" || gotVersion != domain.CurrentTermsAndRiskVersion {
+		t.Errorf("preserved fields mismatch: subject=%v email=%q version=%q", gotSubject, gotEmail, gotVersion)
+	}
+}
+
+func TestRecordUserConsents_AppendsHistory(t *testing.T) {
+	s, _ := newTestStoreWithPool(t)
+	ctx := context.Background()
+
+	uID := uuid.New()
+	if err := s.CreateUser(ctx, uID, "append@example.com", "appendu", "Append", "hash", "user"); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	if err := s.RecordUserConsents(ctx, uID, "append@example.com", []domain.ConsentRecord{
+		{
+			ConsentType:     domain.ConsentTypeTermsAndRisk,
+			DocumentVersion: "2026-01-01.v0",
+			IPAddress:       "192.0.2.1",
+			UserAgent:       "UA-1",
+			Source:          "login_gate",
+		},
+	}); err != nil {
+		t.Fatalf("RecordUserConsents v0: %v", err)
+	}
+
+	if err := s.RecordUserConsents(ctx, uID, "append@example.com", []domain.ConsentRecord{
+		{
+			ConsentType:     domain.ConsentTypeTermsAndRisk,
+			DocumentVersion: domain.CurrentTermsAndRiskVersion,
+			IPAddress:       "192.0.2.2",
+			UserAgent:       "UA-2",
+			Source:          "login_gate",
+		},
+	}); err != nil {
+		t.Fatalf("RecordUserConsents v1: %v", err)
+	}
+
+	list, err := s.ListUserConsents(ctx, uID)
+	if err != nil {
+		t.Fatalf("ListUserConsents: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("len(ListUserConsents) = %d, want 2", len(list))
+	}
+}
+
+
+
