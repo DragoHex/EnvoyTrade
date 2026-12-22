@@ -286,3 +286,110 @@ func TestHandler_NormalizesProduct(t *testing.T) {
 		t.Fatalf("published = %+v, want Product=NRML", masterQueue.published)
 	}
 }
+
+type fakeBrokerScopedResolver struct {
+	brokerCalls   int
+	unscopedCalls int
+	lastBroker    string
+	err           error
+}
+
+func (f *fakeBrokerScopedResolver) ResolveToSymbol(exSeg, secID string) (string, string, error) {
+	f.unscopedCalls++
+	return "MCX", "WRONG_UNSCOPED", nil
+}
+
+func (f *fakeBrokerScopedResolver) ResolveToSymbolForBroker(broker, exSeg, secID string) (string, string, error) {
+	f.brokerCalls++
+	f.lastBroker = broker
+	if f.err != nil {
+		return "", "", f.err
+	}
+	return "NFO", "TMPV-Dec2026-270-CE", nil
+}
+
+func TestHandler_PrefersBrokerScopedSymbolResolution(t *testing.T) {
+	masterID := uuid.New()
+
+	t.Run("prefers ResolveToSymbolForBroker(dhan) over ResolveToSymbol", func(t *testing.T) {
+		masterQueue := &fakePublisher[domain.MasterFill]{}
+		resolver := &fakeBrokerScopedResolver{}
+		handler := &dhancallback.Handler{
+			Accounts:    fakeAccounts{id: masterID, role: "master"},
+			MasterFills: masterQueue,
+			Resolver:    resolver,
+		}
+
+		body, _ := json.Marshal(map[string]any{
+			"dhanClientId":    "1000000001",
+			"orderId":         "DHAN_PB_SCOPED_1",
+			"orderStatus":     "TRADED",
+			"transactionType": "BUY",
+			"exchangeSegment": "NSE_FNO",
+			"productType":     "MARGIN",
+			"orderType":       "LIMIT",
+			"securityId":      "147951",
+			"tradingSymbol":   "PAYLOAD_FALLBACK",
+			"quantity":        1600,
+			"filledQty":       1600,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/broker-callback/dhan", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("got status %d, want 200", rec.Code)
+		}
+		if resolver.brokerCalls != 1 || resolver.lastBroker != "dhan" {
+			t.Fatalf("expected 1 ResolveToSymbolForBroker('dhan') call, got calls=%d broker=%q", resolver.brokerCalls, resolver.lastBroker)
+		}
+		if resolver.unscopedCalls != 0 {
+			t.Fatalf("expected 0 unscoped ResolveToSymbol calls, got %d", resolver.unscopedCalls)
+		}
+		if len(masterQueue.published) != 1 {
+			t.Fatalf("expected 1 fill, got %d", len(masterQueue.published))
+		}
+		fill := masterQueue.published[0]
+		if fill.Exchange != "NFO" || fill.Tradingsymbol != "TMPV-Dec2026-270-CE" {
+			t.Errorf("got %s:%s, want NFO:TMPV-Dec2026-270-CE", fill.Exchange, fill.Tradingsymbol)
+		}
+	})
+
+	t.Run("falls back to payload tradingSymbol when ResolveToSymbolForBroker errors", func(t *testing.T) {
+		masterQueue := &fakePublisher[domain.MasterFill]{}
+		resolver := &fakeBrokerScopedResolver{err: domain.ErrNotFound}
+		handler := &dhancallback.Handler{
+			Accounts:    fakeAccounts{id: masterID, role: "master"},
+			MasterFills: masterQueue,
+			Resolver:    resolver,
+		}
+
+		body, _ := json.Marshal(map[string]any{
+			"dhanClientId":    "1000000001",
+			"orderId":         "DHAN_PB_SCOPED_2",
+			"orderStatus":     "TRADED",
+			"transactionType": "SELL",
+			"exchangeSegment": "NSE_FNO",
+			"productType":     "MARGIN",
+			"orderType":       "LIMIT",
+			"securityId":      "999999",
+			"tradingSymbol":   "NIFTY26DEC24000CE",
+			"quantity":        50,
+			"filledQty":       50,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/broker-callback/dhan", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("got status %d, want 200", rec.Code)
+		}
+		if len(masterQueue.published) != 1 {
+			t.Fatalf("expected 1 fill, got %d", len(masterQueue.published))
+		}
+		fill := masterQueue.published[0]
+		if fill.Exchange != "NFO" || fill.Tradingsymbol != "NIFTY26DEC24000CE" {
+			t.Errorf("got %s:%s, want NFO:NIFTY26DEC24000CE", fill.Exchange, fill.Tradingsymbol)
+		}
+	})
+}

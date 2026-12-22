@@ -51,16 +51,15 @@ func NewBroker(api API, proxied bool, resolver InstrumentLookup) *Broker {
 	}
 }
 
-// NewLiveBroker constructs a live Kotak Neo Broker instance.
+// NewLiveBroker constructs a live Kotak Neo Broker instance with pooled HTTP transport.
 func NewLiveBroker(consumerKey string, session *TradeSessionJSON, proxyURL string, resolver InstrumentLookup) (*Broker, error) {
-	var opts []gokotak.Option
-	proxied := false
-	if strings.TrimSpace(proxyURL) != "" {
-		opts = append(opts, gokotak.WithProxyURL(strings.TrimSpace(proxyURL)))
-		proxied = true
+	httpClient, err := pooledKotakHTTPClient(proxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("build kotak http client: %w", err)
 	}
+	proxied := strings.TrimSpace(proxyURL) != ""
 
-	client := gokotak.New(consumerKey, opts...)
+	client := gokotak.New(consumerKey, gokotak.WithHTTPClient(httpClient))
 	if session != nil {
 		client.SetGateways(session.BaseURL, session.FeedURL, session.RTURL)
 		client.SetSessionTokens(session.Token, session.Sid)

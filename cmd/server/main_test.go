@@ -865,9 +865,11 @@ type fakeInstrumentSyncer struct {
 	kiteCalled    bool
 	kiteExchanges []string
 	kiteErr       error
-	kotakCalled   bool
-	kotakSegments []string
-	kotakErr      error
+	kotakCalled    bool
+	kotakSegments  []string
+	kotakErr       error
+	angeloneCalled bool
+	angeloneErr    error
 }
 
 func (f *fakeInstrumentSyncer) SyncDhan(_ context.Context) error {
@@ -885,6 +887,11 @@ func (f *fakeInstrumentSyncer) SyncKotak(_ context.Context, segments []string) e
 	f.kotakCalled = true
 	f.kotakSegments = segments
 	return f.kotakErr
+}
+
+func (f *fakeInstrumentSyncer) SyncAngelOne(_ context.Context) error {
+	f.angeloneCalled = true
+	return f.angeloneErr
 }
 
 func TestRunSyncInstruments_MissingDatabaseURL(t *testing.T) {
@@ -1549,12 +1556,14 @@ func TestAccountPool_ReEntrantTokenRefresh_DoesNotDeadlock(t *testing.T) {
 		t.Fatal("async token refresh handler did not complete")
 	}
 
-	if !workerPool.HasWorker(fid) {
-		t.Fatal("expected worker to be registered in workerPool")
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if workerPool.HasWorker(fid) && accountPool.Count() == 1 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	if accountPool.Count() != 1 {
-		t.Fatalf("expected AccountPool to hold refreshed broker, count=%d", accountPool.Count())
-	}
+	t.Fatalf("expected worker registered and AccountPool count=1, hasWorker=%v count=%d", workerPool.HasWorker(fid), accountPool.Count())
 }
 
 type panickingRegistrar struct {
@@ -1586,6 +1595,80 @@ func TestDispatchTokenRefreshedAsync_StoreOrRegistrarError_DoesNotPanicOrLeak(t 
 	case <-time.After(1 * time.Second):
 		t.Fatal("expected async dispatcher to recover from panic and finish")
 	}
+}
+
+func TestAsyncTokenRefreshCallback_ReEntrantNoDeadlock(t *testing.T) {
+	fid := uuid.New()
+	store := &syncThreadSafeStore{
+		accounts: map[uuid.UUID]domain.AccountAuthInfo{
+			fid: {
+				ID:                  fid,
+				Role:                "follower",
+				Broker:              "testbroker",
+				ApiKey:              "key-1",
+				AccessToken:         "",
+				AuthStatus:          "pending",
+				IPAddress:           "192.168.1.10",
+				EncryptedPassword:   "enc-pass",
+				EncryptedTotpSecret: "enc-totp",
+			},
+		},
+		proxies: map[string]domain.ProxyIP{
+			"192.168.1.10": {IPAddress: "192.168.1.10", Host: "proxy.internal", Port: 8080},
+		},
+	}
+
+	resolver := setupTestResolver(store)
+	accountPool := broker.NewAccountPool(resolver)
+	workerPool := worker.NewPool()
+	defer workerPool.Shutdown()
+
+	registrar := &workerFollowerRegistrar{
+		pool:     workerPool,
+		resolver: accountPool,
+		store:    &mockWorkerStore{},
+		logger:   slog.Default(),
+	}
+
+	cb := asyncTokenRefreshCallback(context.Background(), accountPool, store, nil, registrar, slog.Default())
+	resolver.syncer = &callbackSyncer{
+		onSyncNow: func(ctx context.Context, id uuid.UUID) error {
+			store.mu.Lock()
+			acc := store.accounts[id]
+			acc.AccessToken = "fresh-angel-jwt"
+			acc.AuthStatus = "authenticated"
+			future := time.Now().Add(6 * time.Hour)
+			acc.TokenExpiresAt = &future
+			store.accounts[id] = acc
+			store.mu.Unlock()
+			return cb(ctx, id)
+		},
+	}
+
+	regDone := make(chan error, 1)
+	go func() {
+		regCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		regDone <- registrar.RegisterFollower(regCtx, fid)
+	}()
+
+	select {
+	case err := <-regDone:
+		if err != nil {
+			t.Fatalf("RegisterFollower failed: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("RegisterFollower deadlocked on asyncTokenRefreshCallback")
+	}
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if workerPool.HasWorker(fid) && accountPool.Count() == 1 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("expected worker registered and AccountPool count=1, hasWorker=%v count=%d", workerPool.HasWorker(fid), accountPool.Count())
 }
 
 type testbrokerPatchStore struct {

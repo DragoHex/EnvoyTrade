@@ -13,28 +13,50 @@ import (
 )
 
 const activeFOInstrumentsForCache = `-- name: ActiveFOInstrumentsForCache :many
-SELECT 
+WITH ranked AS (
+    SELECT 
+        broker,
+        exchange,
+        tradingsymbol,
+        lot_size,
+        tick_size,
+        COALESCE(security_id, '')::text AS security_id,
+        COALESCE(exchange_segment, '')::text AS exchange_segment,
+        expiry,
+        ROW_NUMBER() OVER (
+            PARTITION BY broker
+            ORDER BY
+                CASE
+                    WHEN tradingsymbol ~ '^(NIFTY|BANKNIFTY|FINNIFTY|MIDCPNIFTY|NIFTYNXT50|SENSEX|BANKEX|SENSEX50|CRUDEOIL|NATURALGAS|GOLD|SILVER)' THEN 0
+                    ELSE 1
+                END ASC,
+                expiry ASC,
+                tradingsymbol ASC
+        ) AS rn
+    FROM instruments
+    WHERE expiry IS NOT NULL
+      AND (
+          exchange = ANY(ARRAY['NFO', 'BFO', 'MCX']::text[])
+          OR exchange_segment = ANY(ARRAY['NSE_FNO', 'BSE_FNO', 'MCX_COMM']::text[])
+      )
+      AND expiry >= CURRENT_DATE
+      AND (
+          (expiry >= date_trunc('month', CURRENT_DATE) AND expiry < (date_trunc('month', CURRENT_DATE) + INTERVAL '1 month'))
+          OR expiry <= (CURRENT_DATE + INTERVAL '21 days')
+      )
+)
+SELECT
     broker,
     exchange,
     tradingsymbol,
     lot_size,
     tick_size,
-    COALESCE(security_id, '')::text AS security_id,
-    COALESCE(exchange_segment, '')::text AS exchange_segment,
+    security_id,
+    exchange_segment,
     expiry
-FROM instruments
-WHERE expiry IS NOT NULL
-  AND (
-      exchange = ANY(ARRAY['NFO', 'BFO', 'MCX']::text[])
-      OR exchange_segment = ANY(ARRAY['NSE_FNO', 'BSE_FNO', 'MCX_COMM']::text[])
-  )
-  AND expiry >= CURRENT_DATE
-  AND (
-      (expiry >= date_trunc('month', CURRENT_DATE) AND expiry < (date_trunc('month', CURRENT_DATE) + INTERVAL '1 month'))
-      OR expiry <= (CURRENT_DATE + INTERVAL '21 days')
-  )
+FROM ranked
+WHERE rn <= 4000
 ORDER BY expiry ASC, tradingsymbol ASC
-LIMIT 10000
 `
 
 type ActiveFOInstrumentsForCacheRow struct {
@@ -140,6 +162,119 @@ func (q *Queries) InstrumentSecurityID(ctx context.Context, arg InstrumentSecuri
 	row := q.db.QueryRow(ctx, instrumentSecurityID, arg.Exchange, arg.Tradingsymbol)
 	var i InstrumentSecurityIDRow
 	err := row.Scan(&i.SecurityID, &i.ExchangeSegment, &i.LotSize)
+	return i, err
+}
+
+const instrumentSecurityIDByBroker = `-- name: InstrumentSecurityIDByBroker :one
+SELECT 
+    COALESCE(security_id, '')::text AS security_id,
+    COALESCE(exchange_segment, '')::text AS exchange_segment,
+    lot_size
+FROM instruments
+WHERE broker = $1
+  AND (
+    exchange = $2
+    OR ($2 = 'NFO' AND exchange = 'NSE' AND (segment IN ('D', 'NFO', 'NSE_FNO') OR exchange_segment = 'NSE_FNO'))
+    OR ($2 = 'NSE' AND exchange = 'NFO')
+    OR ($2 = 'BFO' AND exchange = 'BSE' AND (segment IN ('D', 'BFO', 'BSE_FNO') OR exchange_segment = 'BSE_FNO'))
+    OR ($2 = 'BSE' AND exchange = 'BFO')
+  )
+  AND (tradingsymbol = $3 OR UPPER(tradingsymbol) = UPPER($3))
+  AND security_id IS NOT NULL AND security_id != ''
+ORDER BY 
+    CASE WHEN expiry >= CURRENT_DATE THEN 0 ELSE 1 END,
+    expiry ASC NULLS LAST
+LIMIT 1
+`
+
+type InstrumentSecurityIDByBrokerParams struct {
+	Broker        string
+	Exchange      string
+	Tradingsymbol string
+}
+
+type InstrumentSecurityIDByBrokerRow struct {
+	SecurityID      string
+	ExchangeSegment string
+	LotSize         int32
+}
+
+func (q *Queries) InstrumentSecurityIDByBroker(ctx context.Context, arg InstrumentSecurityIDByBrokerParams) (InstrumentSecurityIDByBrokerRow, error) {
+	row := q.db.QueryRow(ctx, instrumentSecurityIDByBroker, arg.Broker, arg.Exchange, arg.Tradingsymbol)
+	var i InstrumentSecurityIDByBrokerRow
+	err := row.Scan(&i.SecurityID, &i.ExchangeSegment, &i.LotSize)
+	return i, err
+}
+
+const instrumentSymbolBySecurityID = `-- name: InstrumentSymbolBySecurityID :one
+SELECT
+    exchange,
+    tradingsymbol,
+    lot_size,
+    COALESCE(tick_size, 0.05)::numeric(10,4) AS tick_size,
+    broker
+FROM instruments
+WHERE UPPER(COALESCE(exchange_segment, '')) = UPPER($1)
+  AND security_id = $2
+ORDER BY
+    CASE WHEN expiry >= CURRENT_DATE THEN 0 ELSE 1 END,
+    expiry ASC NULLS LAST
+LIMIT 1
+`
+
+type InstrumentSymbolBySecurityIDParams struct {
+	ExchangeSegment string
+	SecurityID      string
+}
+
+type InstrumentSymbolBySecurityIDRow struct {
+	Exchange      string
+	Tradingsymbol string
+	LotSize       int32
+	TickSize      decimal.Decimal
+	Broker        string
+}
+
+func (q *Queries) InstrumentSymbolBySecurityID(ctx context.Context, arg InstrumentSymbolBySecurityIDParams) (InstrumentSymbolBySecurityIDRow, error) {
+	row := q.db.QueryRow(ctx, instrumentSymbolBySecurityID, arg.ExchangeSegment, arg.SecurityID)
+	var i InstrumentSymbolBySecurityIDRow
+	err := row.Scan(&i.Exchange, &i.Tradingsymbol, &i.LotSize, &i.TickSize, &i.Broker)
+	return i, err
+}
+
+const instrumentSymbolBySecurityIDByBroker = `-- name: InstrumentSymbolBySecurityIDByBroker :one
+SELECT
+    exchange,
+    tradingsymbol,
+    lot_size,
+    COALESCE(tick_size, 0.05)::numeric(10,4) AS tick_size
+FROM instruments
+WHERE broker = $1
+  AND UPPER(COALESCE(exchange_segment, '')) = UPPER($2)
+  AND security_id = $3
+ORDER BY
+    CASE WHEN expiry >= CURRENT_DATE THEN 0 ELSE 1 END,
+    expiry ASC NULLS LAST
+LIMIT 1
+`
+
+type InstrumentSymbolBySecurityIDByBrokerParams struct {
+	Broker          string
+	ExchangeSegment string
+	SecurityID      string
+}
+
+type InstrumentSymbolBySecurityIDByBrokerRow struct {
+	Exchange      string
+	Tradingsymbol string
+	LotSize       int32
+	TickSize      decimal.Decimal
+}
+
+func (q *Queries) InstrumentSymbolBySecurityIDByBroker(ctx context.Context, arg InstrumentSymbolBySecurityIDByBrokerParams) (InstrumentSymbolBySecurityIDByBrokerRow, error) {
+	row := q.db.QueryRow(ctx, instrumentSymbolBySecurityIDByBroker, arg.Broker, arg.ExchangeSegment, arg.SecurityID)
+	var i InstrumentSymbolBySecurityIDByBrokerRow
+	err := row.Scan(&i.Exchange, &i.Tradingsymbol, &i.LotSize, &i.TickSize)
 	return i, err
 }
 

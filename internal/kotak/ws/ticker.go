@@ -21,11 +21,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// SymbolResolver maps Kotak Neo's (exchangeSegment, securityID) to canonical (exchange, tradingsymbol).
-type SymbolResolver interface {
-	ResolveToSymbol(exchangeSegment, securityID string) (exchange string, tradingsymbol string, err error)
-}
-
 // MasterTickerOption configures MasterTicker behavior.
 type MasterTickerOption func(*MasterTicker)
 
@@ -51,7 +46,6 @@ type MasterTicker struct {
 	rtURL      string
 	proxyURL   string
 	queue      queue.Publisher[domain.MasterFill]
-	resolver   SymbolResolver
 	catchUp    func(context.Context) error
 	logger     *slog.Logger
 
@@ -67,7 +61,6 @@ func NewMasterTicker(
 	tradeSid string,
 	rtURL string,
 	queue queue.Publisher[domain.MasterFill],
-	resolver SymbolResolver,
 	logger *slog.Logger,
 	opts ...MasterTickerOption,
 ) *MasterTicker {
@@ -77,7 +70,6 @@ func NewMasterTicker(
 		tradeSid:   tradeSid,
 		rtURL:      rtURL,
 		queue:      queue,
-		resolver:   resolver,
 		logger:     logger,
 	}
 
@@ -173,17 +165,7 @@ func (t *MasterTicker) handleOrderUpdate(update orderstream.OrderUpdate) {
 	}
 
 	exchange := normalizeExchange(update.ExchangeSegment)
-	tradingsymbol := update.TradingSymbol
-	if tradingsymbol == "" {
-		tradingsymbol = update.Symbol
-	}
-
-	if t.resolver != nil && update.InstrumentToken != "" {
-		if ex, sym, err := t.resolver.ResolveToSymbol(update.ExchangeSegment, update.InstrumentToken); err == nil && sym != "" {
-			exchange = ex
-			tradingsymbol = sym
-		}
-	}
+	tradingsymbol := update.SymbolName()
 
 	rawPayload, _ := json.Marshal(update)
 
@@ -285,7 +267,6 @@ type ProxyResolver interface {
 // TickerFactory implements ticker.Factory for Kotak Neo accounts.
 type TickerFactory struct {
 	queue         queue.Publisher[domain.MasterFill]
-	resolver      SymbolResolver
 	proxyResolver ProxyResolver
 	logger        *slog.Logger
 }
@@ -293,13 +274,11 @@ type TickerFactory struct {
 // NewMasterTickerFactory creates a new ticker.Factory for Kotak Neo accounts.
 func NewMasterTickerFactory(
 	queue queue.Publisher[domain.MasterFill],
-	resolver SymbolResolver,
 	logger *slog.Logger,
 ) *TickerFactory {
 	return &TickerFactory{
-		queue:    queue,
-		resolver: resolver,
-		logger:   logger,
+		queue:  queue,
+		logger: logger,
 	}
 }
 
@@ -344,7 +323,6 @@ func (f *TickerFactory) CreateTicker(
 		sess.Sid,
 		sess.RTURL,
 		f.queue,
-		f.resolver,
 		f.logger,
 		opts...,
 	)

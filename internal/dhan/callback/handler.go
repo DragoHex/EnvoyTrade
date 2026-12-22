@@ -123,7 +123,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var exchange, symbol string
 	if h.Resolver != nil && p.ExchangeSegment != "" && p.SecurityID != "" {
-		if ex, sym, err := h.Resolver.ResolveToSymbol(p.ExchangeSegment, p.SecurityID); err == nil {
+		var ex, sym string
+		var err error
+		if br, ok := h.Resolver.(interface {
+			ResolveToSymbolForBroker(broker, exchangeSegment, securityID string) (string, string, error)
+		}); ok {
+			ex, sym, err = br.ResolveToSymbolForBroker("dhan", p.ExchangeSegment, p.SecurityID)
+		} else {
+			ex, sym, err = h.Resolver.ResolveToSymbol(p.ExchangeSegment, p.SecurityID)
+		}
+		if err == nil {
 			exchange = ex
 			symbol = sym
 		}

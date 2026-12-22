@@ -27,6 +27,9 @@ import (
 //go:embed migrations/0001_init.sql
 var initSchema string
 
+//go:embed migrations/0002_follower_orders_broker_order_id_idx.sql
+var followerOrdersBrokerOrderIDIdxSchema string
+
 const uniqueViolation = "23505"
 const foreignKeyViolation = "23503"
 
@@ -86,6 +89,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 	`
 	if _, err := s.pool.Exec(ctx, alterStatements); err != nil {
 		return fmt.Errorf("migrate instruments columns: %w", err)
+	}
+
+	if _, err := s.pool.Exec(ctx, followerOrdersBrokerOrderIDIdxSchema); err != nil {
+		return fmt.Errorf("0002_follower_orders_broker_order_id_idx: %w", err)
 	}
 
 	return nil
@@ -287,6 +294,45 @@ func (s *Store) AccountByBrokerAndUserID(ctx context.Context, brokerName, broker
 		return uuid.UUID{}, "", "", fmt.Errorf("lookup account by broker and user id: %w", err)
 	}
 	return id, role, apiSecret, nil
+}
+
+// SingleActiveMasterByBroker returns the active master account ID if there is
+// exactly one active master for the given broker, or domain.ErrNotFound when
+// zero or multiple active masters exist.
+func (s *Store) SingleActiveMasterByBroker(ctx context.Context, brokerName string) (uuid.UUID, error) {
+	ids, err := s.queries.ActiveMastersByBroker(ctx, brokerName)
+	if err != nil {
+		return uuid.UUID{}, fmt.Errorf("lookup active masters for broker %s: %w", brokerName, err)
+	}
+	if len(ids) != 1 {
+		return uuid.UUID{}, domain.ErrNotFound
+	}
+	return ids[0], nil
+}
+
+// FollowerAccountByOrderOrTag resolves follower_id from follower_orders using
+// indexed lookups on idempotency_tag first, then broker_order_id.
+func (s *Store) FollowerAccountByOrderOrTag(ctx context.Context, brokerOrderID, tag string) (uuid.UUID, error) {
+	if tag != "" {
+		id, err := s.queries.FollowerAccountByTag(ctx, tag)
+		if err == nil {
+			return id, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return uuid.UUID{}, fmt.Errorf("lookup follower account by tag: %w", err)
+		}
+	}
+	if brokerOrderID != "" {
+		bID := brokerOrderID
+		id, err := s.queries.FollowerAccountByBrokerOrderID(ctx, &bID)
+		if err == nil {
+			return id, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return uuid.UUID{}, fmt.Errorf("lookup follower account by broker order id: %w", err)
+		}
+	}
+	return uuid.UUID{}, domain.ErrNotFound
 }
 
 // CreateFollowLink is a fixture helper for tests and, later, onboarding
@@ -1000,7 +1046,8 @@ func (s *Store) PruneInstrumentsByBroker(ctx context.Context, broker string) (in
 	return s.queries.PruneInstrumentsByBroker(ctx, broker)
 }
 
-// ActiveFOInstrumentsForCache loads up to 10,000 F&O contracts for the current month and next 3 weeks.
+// ActiveFOInstrumentsForCache loads up to 4,000 F&O contracts per broker for the current month and next 3 weeks,
+// prioritizing liquid index contracts so no single broker starves others inside the 20,000-entry cache budget.
 func (s *Store) ActiveFOInstrumentsForCache(ctx context.Context) ([]domain.Instrument, error) {
 	rows, err := s.queries.ActiveFOInstrumentsForCache(ctx)
 	if err != nil {
@@ -1100,7 +1147,7 @@ func (s *Store) BrokerScripDetails(ctx context.Context) (map[string]domain.Broke
 	}
 
 	// Ensure all standard brokers are represented even if 0 rows exist in DB
-	for _, expectedBroker := range []string{"kite", "dhan", "kotakneo"} {
+	for _, expectedBroker := range []string{"kite", "dhan", "kotakneo", "angelone"} {
 		if _, exists := details[expectedBroker]; !exists {
 			details[expectedBroker] = domain.BrokerScripStatus{
 				Broker: expectedBroker,
@@ -1113,8 +1160,47 @@ func (s *Store) BrokerScripDetails(ctx context.Context) (map[string]domain.Broke
 	return details, nil
 }
 
+type pgExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+// ReplaceBrokerInstruments atomically prunes all instruments for broker and inserts
+// the replacement slice in chunks within a single database transaction.
+func (s *Store) ReplaceBrokerInstruments(ctx context.Context, broker string, instruments []domain.Instrument) (int64, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin replace %s instruments tx: %w", broker, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	pruned, err := s.queries.WithTx(tx).PruneInstrumentsByBroker(ctx, broker)
+	if err != nil {
+		return 0, fmt.Errorf("prune %s instruments: %w", broker, err)
+	}
+
+	const chunkSize = 5000
+	for i := 0; i < len(instruments); i += chunkSize {
+		end := i + chunkSize
+		if end > len(instruments) {
+			end = len(instruments)
+		}
+		if err := execBatchInsertInstruments(ctx, tx, instruments[i:end]); err != nil {
+			return 0, fmt.Errorf("batch insert %s instruments chunk [%d:%d]: %w", broker, i, end, err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit replace %s instruments tx: %w", broker, err)
+	}
+	return pruned, nil
+}
+
 // BatchInsertInstruments inserts a slice of instruments in a single bulk UNNEST statement.
 func (s *Store) BatchInsertInstruments(ctx context.Context, instruments []domain.Instrument) error {
+	return execBatchInsertInstruments(ctx, s.pool, instruments)
+}
+
+func execBatchInsertInstruments(ctx context.Context, exec pgExecer, instruments []domain.Instrument) error {
 	if len(instruments) == 0 {
 		return nil
 	}
@@ -1187,7 +1273,7 @@ func (s *Store) BatchInsertInstruments(ctx context.Context, instruments []domain
 			refreshed_at = now();
 	`
 
-	_, err := s.pool.Exec(ctx, query, tokens, brokers, exchanges, symbols, lots, ticks, segments, secIDs, exSegs, expiries)
+	_, err := exec.Exec(ctx, query, tokens, brokers, exchanges, symbols, lots, ticks, segments, secIDs, exSegs, expiries)
 	return err
 }
 
@@ -1234,6 +1320,82 @@ LIMIT 1;`
 		return decimal.Zero, domain.ErrNotFound
 	}
 	return tickSize, err
+}
+
+func canonicalBrokerName(broker string) string {
+	b := strings.ToLower(strings.TrimSpace(broker))
+	switch b {
+	case "angel":
+		return "angelone"
+	case "kotak":
+		return "kotakneo"
+	case "zerodha":
+		return "kite"
+	default:
+		return b
+	}
+}
+
+// InstrumentSecurityIDByBroker resolves native (security_id, exchange_segment, lot_size)
+// strictly within the specified broker so shared symbols never leak across brokers.
+func (s *Store) InstrumentSecurityIDByBroker(ctx context.Context, broker, exchange, tradingsymbol string) (string, string, int, error) {
+	b := canonicalBrokerName(broker)
+	row, err := s.queries.InstrumentSecurityIDByBroker(ctx, sqlcgen.InstrumentSecurityIDByBrokerParams{
+		Broker:        b,
+		Exchange:      exchange,
+		Tradingsymbol: tradingsymbol,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", 0, domain.ErrNotFound
+	}
+	if err != nil {
+		return "", "", 0, fmt.Errorf("instrument security id by broker (%s %s:%s): %w", b, exchange, tradingsymbol, err)
+	}
+	return row.SecurityID, row.ExchangeSegment, int(row.LotSize), nil
+}
+
+// InstrumentSymbolBySecurityIDByBroker resolves canonical (exchange, tradingsymbol, lot_size, tick_size)
+// from Postgres for a broker's (exchange_segment, security_id). Returns domain.ErrNotFound if absent.
+func (s *Store) InstrumentSymbolBySecurityIDByBroker(ctx context.Context, broker, exchangeSegment, securityID string) (string, string, int, decimal.Decimal, error) {
+	b := canonicalBrokerName(broker)
+	seg := strings.TrimSpace(exchangeSegment)
+	secID := strings.TrimSpace(securityID)
+	if b == "" || seg == "" || secID == "" {
+		return "", "", 0, decimal.Zero, domain.ErrNotFound
+	}
+	row, err := s.queries.InstrumentSymbolBySecurityIDByBroker(ctx, sqlcgen.InstrumentSymbolBySecurityIDByBrokerParams{
+		Broker:          b,
+		ExchangeSegment: seg,
+		SecurityID:      secID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", 0, decimal.Zero, domain.ErrNotFound
+	}
+	if err != nil {
+		return "", "", 0, decimal.Zero, fmt.Errorf("instrument symbol by security id (%s %s:%s): %w", b, seg, secID, err)
+	}
+	return row.Exchange, row.Tradingsymbol, int(row.LotSize), row.TickSize, nil
+}
+
+// InstrumentSymbolBySecurityID resolves canonical (exchange, tradingsymbol, lot_size, tick_size, broker)
+// across brokers for an (exchange_segment, security_id) pair. Returns domain.ErrNotFound if absent.
+func (s *Store) InstrumentSymbolBySecurityID(ctx context.Context, exchangeSegment, securityID string) (string, string, int, decimal.Decimal, string, error) {
+	seg := strings.TrimSpace(exchangeSegment)
+	secID := strings.TrimSpace(securityID)
+	if seg == "" || secID == "" {
+		return "", "", 0, decimal.Zero, "", domain.ErrNotFound
+	}
+	row, err := s.queries.InstrumentSymbolBySecurityID(ctx, sqlcgen.InstrumentSymbolBySecurityIDParams{
+		ExchangeSegment: seg,
+		SecurityID:      secID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", 0, decimal.Zero, "", domain.ErrNotFound
+	}
+	if err != nil {
+		return "", "", 0, decimal.Zero, "", fmt.Errorf("instrument symbol by security id (%s:%s): %w", seg, secID, err)
+	}
+	return row.Exchange, row.Tradingsymbol, int(row.LotSize), row.TickSize, row.Broker, nil
 }
 
 // InstrumentSecurityID resolves native (security_id, exchange_segment, lot_size) for an

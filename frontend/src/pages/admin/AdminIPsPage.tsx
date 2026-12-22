@@ -25,6 +25,8 @@ import { useEscapeKey } from '../../utils/useEscapeKey'
 export const WHITELISTED_BROKER_OPTIONS = [
   { value: 'Zerodha', label: 'Zerodha' },
   { value: 'Dhan', label: 'Dhan' },
+  { value: 'Kotak', label: 'Kotak Neo' },
+  { value: 'AngelOne', label: 'Angel One' },
   { value: 'TestBroker', label: 'TestBroker' },
   { value: '', label: 'All Brokers (Unrestricted)' },
 ]
@@ -41,18 +43,41 @@ export const IP_TYPE_OPTIONS = [
   { value: 'IPV6', label: 'IPv6' },
 ]
 
+const ANGEL_BROKER_ALIASES = new Set([
+  'angel',
+  'angelone',
+  'angel one',
+  'angel-one',
+  'angel_one',
+  'angelbroking',
+  'angel broking',
+  'angel-broking',
+  'angel_broking',
+])
+
 export function getWhitelistedBrokerSelectOptions(currentVal?: string) {
   const options = [
     { value: 'Zerodha', label: 'Zerodha', badge: { text: 'Specialized', variant: 'emerald' as const } },
     { value: 'Dhan', label: 'Dhan', badge: { text: 'Specialized', variant: 'emerald' as const } },
     { value: 'Kotak', label: 'Kotak Neo', badge: { text: 'Specialized', variant: 'emerald' as const } },
+    { value: 'AngelOne', label: 'Angel One', badge: { text: 'Specialized', variant: 'emerald' as const } },
     { value: 'TestBroker', label: 'TestBroker', badge: { text: 'Specialized', variant: 'emerald' as const } },
     { value: '', label: 'All Brokers (Unrestricted)', badge: { text: 'Unrestricted', variant: 'slate' as const } },
   ]
-  if (currentVal && !options.some((o) => o.value === currentVal || (currentVal.toLowerCase() === 'kotakneo' && o.value === 'Kotak'))) {
+  const trimmed = currentVal?.trim()
+  const lower = trimmed?.toLowerCase() ?? ''
+  if (
+    trimmed &&
+    !options.some(
+      (o) =>
+        o.value === trimmed ||
+        (lower === 'kotakneo' && o.value === 'Kotak') ||
+        (ANGEL_BROKER_ALIASES.has(lower) && o.value === 'AngelOne')
+    )
+  ) {
     options.unshift({
-      value: currentVal,
-      label: currentVal,
+      value: trimmed,
+      label: trimmed,
       badge: { text: 'Specialized', variant: 'emerald' as const },
     })
   }

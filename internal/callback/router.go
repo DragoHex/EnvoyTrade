@@ -63,6 +63,10 @@ func (r *AdaptiveRouter) getHandler(broker string) http.Handler {
 		return r.handlers["kotakneo"]
 	case "kotakneo":
 		return r.handlers["kotak"]
+	case "angel":
+		return r.handlers["angelone"]
+	case "angelone":
+		return r.handlers["angel"]
 	}
 	return nil
 }
@@ -170,8 +174,8 @@ func fingerprintPayload(body []byte) string {
 		return "symphony"
 	}
 
-	// Angel One signature: "uniqueorderid" AND "filledshares"
-	if bytes.Contains(body, []byte(`"uniqueorderid"`)) && bytes.Contains(body, []byte(`"filledshares"`)) {
+	// Angel One signature: ("uniqueorderid" OR "symboltoken") AND "filledshares"
+	if (bytes.Contains(body, []byte(`"uniqueorderid"`)) || bytes.Contains(body, []byte(`"symboltoken"`))) && bytes.Contains(body, []byte(`"filledshares"`)) {
 		return "angelone"
 	}
 

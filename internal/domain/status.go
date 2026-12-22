@@ -89,7 +89,8 @@ func SanitizeAuthError(raw string) string {
 		strings.Contains(lower, "connect login") ||
 		strings.Contains(lower, "kite login error") ||
 		strings.Contains(lower, "kite 2fa error") ||
-		strings.Contains(lower, "kotak-neo api error")
+		strings.Contains(lower, "kotak-neo api error") ||
+		strings.Contains(lower, "angelone api error")
 
 	// If no backend API traces and already a clean user-facing message, preserve it
 	if !hasBackendAPITraces {

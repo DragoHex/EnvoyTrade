@@ -78,6 +78,7 @@ type dhanOrderAlertData struct {
 	Segment         string          `json:"Segment"`
 	SecurityID      string          `json:"SecurityId"`
 	TradingSymbol   string          `json:"TradingSymbol"`
+	Symbol          string          `json:"symbol"`
 	Product         string          `json:"Product"`
 	TxnType         string          `json:"TxnType"`
 	OrderType       string          `json:"OrderType"`
@@ -377,13 +378,25 @@ func (t *MasterTicker) handleOrderAlert(data dhanOrderAlertData, raw []byte) {
 	exSegment := dhan.MapExchangeSegment(data.Exchange, data.Segment)
 	var exchange, symbol string
 	if t.resolver != nil && exSegment != "" && data.SecurityID != "" {
-		if ex, sym, err := t.resolver.ResolveToSymbol(exSegment, data.SecurityID); err == nil {
+		var ex, sym string
+		var err error
+		if br, ok := t.resolver.(interface {
+			ResolveToSymbolForBroker(broker, exchangeSegment, securityID string) (string, string, error)
+		}); ok {
+			ex, sym, err = br.ResolveToSymbolForBroker("dhan", exSegment, data.SecurityID)
+		} else {
+			ex, sym, err = t.resolver.ResolveToSymbol(exSegment, data.SecurityID)
+		}
+		if err == nil {
 			exchange = ex
 			symbol = sym
 		}
 	}
 	if symbol == "" {
-		symbol = data.TradingSymbol
+		symbol = strings.TrimSpace(data.TradingSymbol)
+	}
+	if symbol == "" {
+		symbol = strings.TrimSpace(data.Symbol)
 	}
 	if exchange == "" {
 		exchange = normalizeDhanExchange(data.Exchange, data.Segment)

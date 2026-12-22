@@ -74,7 +74,10 @@ func RenewToken(ctx context.Context, clientID, token string, proxyCfg *ProxyConf
 		return "", time.Time{}, fmt.Errorf("%w: missing access token", domain.ErrAuthExpired)
 	}
 
-	opts := BuildClientOptions(proxyCfg, extraOpts...)
+	opts, err := BuildClientOptions(proxyCfg, extraOpts...)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("build dhan client options: %w", err)
+	}
 	client := godhan.NewClient(clientID, token, opts...)
 	resp, err := client.RenewToken(ctx)
 	if err != nil {

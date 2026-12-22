@@ -273,6 +273,37 @@ func TestAdaptiveRouter_NegativeAndEdgeCases(t *testing.T) {
 			t.Errorf("oversized body status = %d, want 400", rec.Code)
 		}
 	})
+
+	t.Run("Symmetric angelone to angel handler alias", func(t *testing.T) {
+		angelH := &recordHandler{}
+		router := callback.NewAdaptiveRouter()
+		router.Register("angel", angelH)
+
+		req := httptest.NewRequest(http.MethodPost, "/broker-callback?broker=angelone", bytes.NewBufferString(`{"orderid":"1"}`))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK || angelH.called != 1 {
+			t.Errorf("expected angelone to route to registered angel handler: code=%d called=%d", rec.Code, angelH.called)
+		}
+	})
+
+	t.Run("Angel One payload without uniqueorderid fingerprints via symboltoken and filledshares", func(t *testing.T) {
+		angelH := &recordHandler{}
+		kiteH := &recordHandler{}
+		router := callback.NewAdaptiveRouter()
+		router.Register("angelone", angelH)
+		router.SetDefault(kiteH)
+
+		payload := `{"variety":"NORMAL","ordertype":"MARKET","producttype":"DELIVERY","quantity":"10","tradingsymbol":"SBIN-EQ","symboltoken":"3045","transactiontype":"BUY","exchange":"NSE","orderid":"210611000001234","status":"complete","filledshares":"10","unfilledshares":"0","averageprice":"435.50"}`
+		req := httptest.NewRequest(http.MethodPost, "/broker-callback", bytes.NewBufferString(payload))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK || angelH.called != 1 || kiteH.called != 0 {
+			t.Errorf("expected angelone handler to be called (code=%d angel=%d kite=%d)", rec.Code, angelH.called, kiteH.called)
+		}
+	})
 }
 
 func BenchmarkAdaptiveRouter_Fingerprint(b *testing.B) {

@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"envoytrade/internal/broker"
 	"envoytrade/internal/domain"
 
 	gokotak "github.com/DragoHex/gokotakneo"
@@ -46,12 +48,16 @@ type PortfolioSyncer struct {
 	OnTokenRefreshed func(ctx context.Context, accountID uuid.UUID) error
 }
 
+func pooledKotakHTTPClient(proxyURL string) (*http.Client, error) {
+	return broker.ClientForProxyURL(proxyURL)
+}
+
 func defaultSyncAPIFactory(consumerKey string, sess *TradeSessionJSON, proxyURL string) (SyncAPI, error) {
-	var opts []gokotak.Option
-	if strings.TrimSpace(proxyURL) != "" {
-		opts = append(opts, gokotak.WithProxyURL(strings.TrimSpace(proxyURL)))
+	httpClient, err := pooledKotakHTTPClient(proxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("build kotak http client: %w", err)
 	}
-	client := gokotak.New(consumerKey, opts...)
+	client := gokotak.New(consumerKey, gokotak.WithHTTPClient(httpClient))
 	if sess != nil {
 		client.SetGateways(sess.BaseURL, sess.FeedURL, sess.RTURL)
 		client.SetSessionTokens(sess.Token, sess.Sid)

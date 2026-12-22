@@ -14,6 +14,7 @@ import (
 
 	"envoytrade/internal/domain"
 
+	"github.com/DragoHex/goangelone"
 	"github.com/DragoHex/godhan"
 	"github.com/shopspring/decimal"
 )
@@ -22,6 +23,7 @@ import (
 type SyncerStore interface {
 	PruneInstrumentsByBroker(ctx context.Context, broker string) (int64, error)
 	BatchInsertInstruments(ctx context.Context, instruments []domain.Instrument) error
+	ReplaceBrokerInstruments(ctx context.Context, broker string, instruments []domain.Instrument) (int64, error)
 	VacuumInstruments(ctx context.Context) error
 	InstrumentCountByBroker(ctx context.Context) (map[string]int64, error)
 }
@@ -33,12 +35,13 @@ type HTTPClient interface {
 
 // Syncer manages streaming downloads and transactional replacements of instrument masters.
 type Syncer struct {
-	store       SyncerStore
-	httpClient  HTTPClient
-	logger      *slog.Logger
-	dhanURL     string
-	kiteBaseURL string
+	store        SyncerStore
+	httpClient   HTTPClient
+	logger       *slog.Logger
+	dhanURL      string
+	kiteBaseURL  string
 	kotakBaseURL string
+	angeloneURL  string
 }
 
 // NewSyncer constructs an initialized Syncer.
@@ -50,6 +53,7 @@ func NewSyncer(store SyncerStore, logger *slog.Logger) *Syncer {
 		dhanURL:      godhan.DefaultScripMasterURL,
 		kiteBaseURL:  "https://api.kite.trade/instruments",
 		kotakBaseURL: "https://lapi.kotaksecurities.com/script-details/1.0/masterscrip",
+		angeloneURL:  goangelone.DefaultScripMasterURL,
 	}
 }
 
@@ -73,6 +77,11 @@ func (s *Syncer) SetKiteBaseURL(url string) {
 // SetKotakBaseURL overrides the default Kotak masterscrip base endpoint (useful for tests).
 func (s *Syncer) SetKotakBaseURL(url string) {
 	s.kotakBaseURL = url
+}
+
+// SetAngelOneURL overrides the default Angel One scrip master JSON endpoint (useful for tests).
+func (s *Syncer) SetAngelOneURL(url string) {
+	s.angeloneURL = url
 }
 
 // SetHTTPClient overrides the default HTTP client (useful for tests).
@@ -140,6 +149,46 @@ func dhanSegmentBase(exSeg string) int64 {
 	default:
 		return 1700000000000
 	}
+}
+
+func angelOneSegmentBase(exSeg string) int64 {
+	switch exSeg {
+	case "NSE":
+		return 3000000000000
+	case "NFO":
+		return 3100000000000
+	case "BSE":
+		return 3200000000000
+	case "BFO":
+		return 3300000000000
+	case "MCX":
+		return 3400000000000
+	case "CDS":
+		return 3500000000000
+	default:
+		return 3600000000000
+	}
+}
+
+// assignPartitionedToken offsets secIDInt by segmentBase within a 1e11 bucket and falls
+// back to a unique sequence under fallbackBase when secIDInt is out of range or already seen.
+func assignPartitionedToken(segmentBase, secIDInt, fallbackBase int64, seenTokens map[int64]struct{}, fallbackSeq *int64) int64 {
+	var token int64
+	if secIDInt > 0 && secIDInt < 100000000000 {
+		token = segmentBase + secIDInt
+	}
+	if _, exists := seenTokens[token]; token == 0 || exists {
+		for {
+			*fallbackSeq++
+			candidate := fallbackBase + *fallbackSeq
+			if _, used := seenTokens[candidate]; !used {
+				token = candidate
+				break
+			}
+		}
+	}
+	seenTokens[token] = struct{}{}
+	return token
 }
 
 // isDhanEquity reports whether a Dhan scrip record is a cash equity or index instrument.
@@ -454,6 +503,136 @@ func (s *Syncer) SyncKotak(ctx context.Context, segments []string) error {
 	return nil
 }
 
+// isAngelOneRetained reports whether an Angel One scrip master entry should be stored.
+// Retains all derivatives/commodities (NFO, BFO, MCX, CDS) plus NSE/BSE cash equities (-EQ, -BE)
+// because SmartAPI PlaceOrder requires both SymbolToken and TradingSymbol.
+func isAngelOneRetained(exchSeg, symbol string) bool {
+	ex := strings.ToUpper(strings.TrimSpace(exchSeg))
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		return false
+	}
+	switch ex {
+	case "NFO", "BFO", "MCX", "CDS":
+		return true
+	case "NSE", "BSE":
+		return strings.HasSuffix(sym, "-EQ") || strings.HasSuffix(sym, "-BE")
+	default:
+		return false
+	}
+}
+
+func parseAngelExpiry(raw string) *time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	// Normalize e.g. "26NOV2026" -> "26Nov2026" for Go time.Parse("02Jan2006")
+	if len(s) == 9 {
+		normalized := s[:2] + strings.ToUpper(s[2:3]) + strings.ToLower(s[3:5]) + s[5:]
+		if t, err := time.Parse("02Jan2006", normalized); err == nil {
+			return &t
+		}
+	}
+	for _, layout := range []string{"02-Jan-2006", "2006-01-02", "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return &t
+		}
+	}
+	return nil
+}
+
+// SyncAngelOne streams Angel One's OpenAPIScripMaster.json, filters retained contracts,
+// and only upon 100% parse success replaces Angel One records transactionally.
+func (s *Syncer) SyncAngelOne(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.angeloneURL, nil)
+	if err != nil {
+		return fmt.Errorf("create angelone request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("fetch angelone scrips: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected http status %d fetching angelone scrips", resp.StatusCode)
+	}
+
+	rawInsts, err := goangelone.ParseInstruments(resp.Body)
+	if err != nil {
+		return fmt.Errorf("parse angelone instruments: %w", err)
+	}
+	if len(rawInsts) == 0 {
+		return errors.New("angelone returned 0 instruments, skipping replacement")
+	}
+
+	instruments := make([]domain.Instrument, 0, len(rawInsts)/2)
+	seenTokens := make(map[int64]struct{}, len(rawInsts)/2)
+	var fallbackSeq int64
+	paiseDivisor := decimal.NewFromInt(100)
+
+	for _, inst := range rawInsts {
+		tok := strings.TrimSpace(inst.Token)
+		sym := strings.ToUpper(strings.TrimSpace(inst.Symbol))
+		exSeg := strings.ToUpper(strings.TrimSpace(inst.ExchSeg))
+		if tok == "" || !isAngelOneRetained(exSeg, sym) {
+			continue
+		}
+
+		secIDInt, _ := strconv.ParseInt(tok, 10, 64)
+		// Partition AngelOne tokens by exchange segment within [3e12, 4e12) so identical
+		// numeric tokens across segments (e.g. NSE vs CDS) never overwrite each other.
+		token := assignPartitionedToken(angelOneSegmentBase(exSeg), secIDInt, 3800000000000, seenTokens, &fallbackSeq)
+
+		lot := int(inst.ParsedLotSize())
+		if lot <= 0 {
+			lot = 1
+		}
+
+		tick := decimal.Zero
+		if tsRaw := strings.TrimSpace(inst.TickSize); tsRaw != "" {
+			if parsedTick, parseErr := decimal.NewFromString(tsRaw); parseErr == nil && parsedTick.GreaterThan(decimal.Zero) {
+				// Angel One OpenAPIScripMaster reports tick_size in paise (e.g. "5.000000" -> 0.05 INR).
+				tick = parsedTick.Div(paiseDivisor)
+			}
+		}
+
+		instruments = append(instruments, domain.Instrument{
+			InstrumentToken: token,
+			Broker:          "angelone",
+			Exchange:        exSeg,
+			Tradingsymbol:   sym,
+			LotSize:         lot,
+			TickSize:        tick,
+			Segment:         exSeg,
+			SecurityID:      tok,
+			ExchangeSegment: exSeg,
+			Expiry:          parseAngelExpiry(inst.Expiry),
+			RefreshedAt:     time.Now(),
+		})
+	}
+
+	if len(instruments) == 0 {
+		return errors.New("angelone returned 0 retained instruments, skipping replacement")
+	}
+
+	pruned, err := s.store.ReplaceBrokerInstruments(ctx, "angelone", instruments)
+	if err != nil {
+		return fmt.Errorf("replace angelone instruments: %w", err)
+	}
+	s.log().Info("angelone instruments pruned", "pruned", pruned)
+
+	if err := s.store.VacuumInstruments(ctx); err != nil {
+		s.log().Warn("vacuum instruments after angelone sync failed", "error", err)
+	}
+
+	s.log().Info("angelone instruments successfully synced", "count", len(instruments))
+	return nil
+}
+
 func (s *Syncer) kotakSegmentURL(seg string) string {
 	base := strings.TrimRight(s.kotakBaseURL, "/")
 	if strings.Contains(base, "wso2-scripmaster") {
@@ -623,6 +802,8 @@ func (s *Syncer) EnsureBrokerInstrumentsSynced(ctx context.Context, brokers []st
 				syncErr = s.SyncKite(ctx, nil)
 			case "kotak", "kotakneo":
 				syncErr = s.SyncKotak(ctx, nil)
+			case "angelone", "angel":
+				syncErr = s.SyncAngelOne(ctx)
 			}
 			if syncErr != nil {
 				s.log().Error("initial instrument sync failed", "broker", bLower, "error", syncErr)
@@ -659,6 +840,11 @@ func (s *Syncer) SyncBroker(ctx context.Context, broker string, onComplete func(
 	if b == "all" || b == "kotak" || b == "kotakneo" {
 		if err := s.SyncKotak(ctx, nil); err != nil {
 			errs = append(errs, fmt.Errorf("sync kotak: %w", err))
+		}
+	}
+	if b == "all" || b == "angelone" || b == "angel" {
+		if err := s.SyncAngelOne(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("sync angelone: %w", err))
 		}
 	}
 	if len(errs) > 0 {
@@ -702,6 +888,11 @@ func (s *Syncer) StartDailyRoutine(ctx context.Context, targetHour, targetMinute
 				// Run Kotak sync
 				if err := s.SyncKotak(ctx, nil); err != nil {
 					s.log().Error("daily sync kotak failed", "error", err)
+				}
+
+				// Run Angel One sync
+				if err := s.SyncAngelOne(ctx); err != nil {
+					s.log().Error("daily sync angelone failed", "error", err)
 				}
 
 				// Trigger cache refresh

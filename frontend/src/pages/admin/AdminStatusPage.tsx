@@ -525,7 +525,7 @@ export function AdminStatusPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    <For each={['kite', 'dhan', 'kotakneo']}>
+                    <For each={['kite', 'dhan', 'kotakneo', 'angelone']}>
                       {(brokerKey) => {
                         const b = () => scripStatus()!.brokers[brokerKey] || { broker: brokerKey, count: 0, status: 'empty' }
                         return (

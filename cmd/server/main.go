@@ -28,6 +28,9 @@ import (
 	"time"
 
 	"envoytrade/frontend"
+	"envoytrade/internal/angelone"
+	angelonecallback "envoytrade/internal/angelone/callback"
+	angelonews "envoytrade/internal/angelone/ws"
 	"envoytrade/internal/archive"
 	"envoytrade/internal/broker"
 	unifiedcallback "envoytrade/internal/callback"
@@ -54,6 +57,7 @@ import (
 	"envoytrade/internal/ticker"
 	"envoytrade/internal/worker"
 
+	"github.com/DragoHex/goangelone"
 	"github.com/google/uuid"
 )
 
@@ -219,6 +223,7 @@ type instrumentSyncRunner interface {
 	SyncDhan(ctx context.Context) error
 	SyncKite(ctx context.Context, exchanges []string) error
 	SyncKotak(ctx context.Context, segments []string) error
+	SyncAngelOne(ctx context.Context) error
 }
 
 var newInstrumentSyncer = func(store instrument.SyncerStore, logger *slog.Logger) instrumentSyncRunner {
@@ -236,7 +241,7 @@ var connectPostgres = func(ctx context.Context, dbURL string) (*postgres.Store, 
 func runSyncInstruments(logger *slog.Logger, args []string) error {
 	fs := flag.NewFlagSet("sync-instruments", flag.ContinueOnError)
 	var (
-		brokerChoice = fs.String("broker", "all", "Broker to sync: 'all', 'dhan', 'kite', or 'kotak'")
+		brokerChoice = fs.String("broker", "all", "Broker to sync: 'all', 'dhan', 'kite', 'kotak', or 'angelone'")
 		exchangesStr = fs.String("exchanges", "MCX,NFO,BFO", "Comma-separated exchanges for Kite")
 		timeoutDur   = fs.Duration("timeout", 10*time.Minute, "Overall sync timeout")
 	)
@@ -253,9 +258,10 @@ func runSyncInstruments(logger *slog.Logger, args []string) error {
 	syncDhan := choice == "all" || choice == "dhan"
 	syncKite := choice == "all" || choice == "kite"
 	syncKotak := choice == "all" || choice == "kotak" || choice == "kotakneo"
+	syncAngelOne := choice == "all" || choice == "angelone" || choice == "angel"
 
-	if !syncDhan && !syncKite && !syncKotak {
-		return fmt.Errorf("invalid broker choice %q: must be 'all', 'dhan', 'kite', or 'kotak'", *brokerChoice)
+	if !syncDhan && !syncKite && !syncKotak && !syncAngelOne {
+		return fmt.Errorf("invalid broker choice %q: must be 'all', 'dhan', 'kite', 'kotak', or 'angelone'", *brokerChoice)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeoutDur)
@@ -311,6 +317,15 @@ func runSyncInstruments(logger *slog.Logger, args []string) error {
 			return fmt.Errorf("sync kotak instruments: %w", err)
 		}
 		logger.Info("sync-instruments: Kotak sync completed", "duration", time.Since(start))
+	}
+
+	if syncAngelOne {
+		logger.Info("sync-instruments: syncing Angel One scrip master...")
+		start := time.Now()
+		if err := syncer.SyncAngelOne(ctx); err != nil {
+			return fmt.Errorf("sync angelone instruments: %w", err)
+		}
+		logger.Info("sync-instruments: Angel One sync completed", "duration", time.Since(start))
 	}
 
 	logger.Info("sync-instruments: successfully synced all requested instruments")
@@ -403,8 +418,8 @@ func run(logger *slog.Logger) error {
 	}
 	logger.Info("database migrations applied")
 
-	// Pre-allocated 10,000 capacity unified instrument cache
-	instrumentCache := instrument.NewCache(10000, store, logger.With("component", "instrument_cache"))
+	// Pre-allocated 20,000 capacity unified instrument cache
+	instrumentCache := instrument.NewCache(20000, store, logger.With("component", "instrument_cache"))
 	if err := instrumentCache.AutoLoadActiveFO(ctx); err != nil {
 		logger.Warn("auto-load active fo instruments failed on boot", "error", err)
 	}
@@ -419,7 +434,7 @@ func run(logger *slog.Logger) error {
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
-		if err := instrumentSyncer.EnsureBrokerInstrumentsSynced(bgCtx, []string{"kite", "dhan"}, func(c context.Context) error {
+		if err := instrumentSyncer.EnsureBrokerInstrumentsSynced(bgCtx, []string{"kite", "dhan", "kotakneo", "angelone"}, func(c context.Context) error {
 			return instrumentCache.AutoLoadActiveFO(c)
 		}); err != nil {
 			logger.Warn("ensure broker instruments synced failed on boot", "error", err)
@@ -481,6 +496,25 @@ func run(logger *slog.Logger) error {
 	brokerRegistry.Register("dhan", dhanBrokerFactory)
 	brokerRegistry.Register("kotak", kotakBrokerFactory)
 	brokerRegistry.Register("kotakneo", kotakBrokerFactory)
+	angeloneBrokerFactory := broker.FactoryFunc(func(ctx context.Context, acc broker.BrokerAccount) (broker.Broker, error) {
+		var proxyCfg *goangelone.ProxyConfig
+		if acc.ProxyHost != "" {
+			proxyCfg = &goangelone.ProxyConfig{
+				Scheme:       "https",
+				Host:         acc.ProxyHost,
+				Port:         acc.ProxyPort,
+				ClientID:     acc.ProxyUsername,
+				ClientSecret: acc.ProxyPassword,
+			}
+		}
+		var sess *angelone.SessionJSON
+		if acc.AccessToken != "" {
+			sess, _ = angelone.DeserializeSession(acc.AccessToken)
+		}
+		return angelone.NewLiveBroker(acc.ApiKey, sess, proxyCfg, acc.IPAddress, instrumentCache)
+	})
+	brokerRegistry.Register("angelone", angeloneBrokerFactory)
+	brokerRegistry.Register("angel", angeloneBrokerFactory)
 	brokerRegistry.Register("testbroker", testbroker.NewBrokerFactory())
 
 	rawKiteSyncer := &kite.PortfolioSyncer{
@@ -494,11 +528,17 @@ func run(logger *slog.Logger) error {
 		Store:   store,
 		Renewer: kotakRenewer,
 	}
+	angeloneRenewer := angelone.NewRenewer(store, logger.With("component", "angelone_renewer"))
+	rawAngelOneSyncer := &angelone.PortfolioSyncer{
+		Store:   store,
+		Renewer: angeloneRenewer,
+	}
 	multiSyncer := &multiBrokerSyncer{
-		store:       store,
-		kiteSyncer:  rawKiteSyncer,
-		dhanSyncer:  rawDhanSyncer,
-		kotakSyncer: rawKotakSyncer,
+		store:          store,
+		kiteSyncer:     rawKiteSyncer,
+		dhanSyncer:     rawDhanSyncer,
+		kotakSyncer:    rawKotakSyncer,
+		angeloneSyncer: rawAngelOneSyncer,
 	}
 	syncer := kite.NewDebouncedSyncer(multiSyncer, 500*time.Millisecond)
 	syncer.Logger = logger.With("component", "portfolio_sync_debouncer")
@@ -626,6 +666,14 @@ func run(logger *slog.Logger) error {
 		Logger:          logger.With("component", "dhan_postback"),
 	}
 	postbackRouter.Register("dhan", dhanPostback)
+	angelonePostback := &angelonecallback.Handler{
+		Accounts:        store,
+		MasterFills:     masterFillQueue,
+		FollowerUpdates: orderUpdateQueue,
+		Logger:          logger.With("component", "angelone_postback"),
+	}
+	postbackRouter.Register("angelone", angelonePostback)
+	postbackRouter.Register("angel", angelonePostback)
 	postbackRouter.SetDefault(kitePostback)
 
 	// Reconciliation poller
@@ -655,14 +703,18 @@ func run(logger *slog.Logger) error {
 	tickerManager := ticker.NewManager(store, poller, logger.With("component", "ticker_manager"))
 	kiteTickerFactory := kite.NewTickerFactory(masterFillQueue, logger.With("component", "kite_ticker"))
 	dhanTickerFactory := dhanws.NewTickerFactory(masterFillQueue, instrumentCache, logger.With("component", "dhan_ticker"))
-	kotakTickerFactory := kotakws.NewMasterTickerFactory(masterFillQueue, instrumentCache, logger.With("component", "kotak_ticker"))
+	kotakTickerFactory := kotakws.NewMasterTickerFactory(masterFillQueue, logger.With("component", "kotak_ticker"))
 	kotakTickerFactory.SetProxyResolver(store)
+	angeloneTickerFactory := angelonews.NewMasterTickerFactory(masterFillQueue, logger.With("component", "angelone_ticker"))
+	angeloneTickerFactory.SetProxyResolver(store)
 	testbrokerTickerFactory := testbroker.NewTickerFactory(masterFillQueue, logger.With("component", "testbroker_ticker"))
 	tickerManager.RegisterFactory("kite", kiteTickerFactory)
 	tickerManager.RegisterFactory("zerodha", kiteTickerFactory)
 	tickerManager.RegisterFactory("dhan", dhanTickerFactory)
 	tickerManager.RegisterFactory("kotak", kotakTickerFactory)
 	tickerManager.RegisterFactory("kotakneo", kotakTickerFactory)
+	tickerManager.RegisterFactory("angelone", angeloneTickerFactory)
+	tickerManager.RegisterFactory("angel", angeloneTickerFactory)
 	tickerManager.RegisterFactory("testbroker", testbrokerTickerFactory)
 	defer tickerManager.Shutdown()
 
@@ -670,18 +722,14 @@ func run(logger *slog.Logger) error {
 		logger.Error("sync active masters tickers failed", "error", err)
 	}
 
+	onTokenRefreshed := asyncTokenRefreshCallback(ctx, evicter, store, tickerManager, followerRegistrar, logger)
+
 	// Auto-restart master ticker or refresh follower worker on headless token refresh
-	rawKiteSyncer.OnTokenRefreshed = func(_ context.Context, accountID uuid.UUID) error {
-		dispatchTokenRefreshedAsync(ctx, accountID, evicter, store, tickerManager, followerRegistrar, logger)
-		return nil
-	}
+	rawKiteSyncer.OnTokenRefreshed = onTokenRefreshed
 
 	// Scheduled Dhan token renewal (12:15 AM & 06:00 AM IST)
 	dhanRenewer := dhan.NewRenewer(store, logger.With("component", "dhan_renewer"))
-	dhanRenewer.OnTokenRefreshed = func(_ context.Context, accountID uuid.UUID) error {
-		dispatchTokenRefreshedAsync(ctx, accountID, evicter, store, tickerManager, followerRegistrar, logger)
-		return nil
-	}
+	dhanRenewer.OnTokenRefreshed = onTokenRefreshed
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -695,15 +743,14 @@ func run(logger *slog.Logger) error {
 	}()
 
 	// Scheduled Kotak Neo token renewal (06:30 AM IST)
-	kotakRenewer.OnTokenRefreshed = func(_ context.Context, accountID uuid.UUID) error {
-		dispatchTokenRefreshedAsync(ctx, accountID, evicter, store, tickerManager, followerRegistrar, logger)
-		return nil
-	}
-	rawKotakSyncer.OnTokenRefreshed = func(_ context.Context, accountID uuid.UUID) error {
-		dispatchTokenRefreshedAsync(ctx, accountID, evicter, store, tickerManager, followerRegistrar, logger)
-		return nil
-	}
+	kotakRenewer.OnTokenRefreshed = onTokenRefreshed
+	rawKotakSyncer.OnTokenRefreshed = onTokenRefreshed
 	kotakRenewer.Start(ctx)
+
+	// Scheduled Angel One token renewal (06:00 AM IST)
+	angeloneRenewer.OnTokenRefreshed = onTokenRefreshed
+	rawAngelOneSyncer.OnTokenRefreshed = onTokenRefreshed
+	angeloneRenewer.Start(ctx)
 
 	// Periodic session expiration cleaner
 	go func() {
@@ -861,11 +908,12 @@ type accountBrokerStore interface {
 }
 
 type multiBrokerSyncer struct {
-	store       accountBrokerStore
-	kiteSyncer  portfolioSyncer
-	dhanSyncer  portfolioSyncer
-	kotakSyncer portfolioSyncer
-	syncAccount func(ctx context.Context, brokerName string, id uuid.UUID) error
+	store          accountBrokerStore
+	kiteSyncer     portfolioSyncer
+	dhanSyncer     portfolioSyncer
+	kotakSyncer    portfolioSyncer
+	angeloneSyncer portfolioSyncer
+	syncAccount    func(ctx context.Context, brokerName string, id uuid.UUID) error
 }
 
 func (m *multiBrokerSyncer) SyncAccountPortfolio(ctx context.Context, accountID uuid.UUID) error {
@@ -886,6 +934,10 @@ func (m *multiBrokerSyncer) SyncAccountPortfolio(ctx context.Context, accountID 
 	case "kotak", "kotakneo":
 		if m.kotakSyncer != nil {
 			syncErr = m.kotakSyncer.SyncAccountPortfolio(ctx, accountID)
+		}
+	case "angelone", "angel":
+		if m.angeloneSyncer != nil {
+			syncErr = m.angeloneSyncer.SyncAccountPortfolio(ctx, accountID)
 		}
 	default:
 		if m.kiteSyncer != nil {
@@ -1087,6 +1139,20 @@ func registerFollowerWithTimeout(ctx context.Context, registrar followerRegistra
 
 type accountEvicter interface {
 	Evict(accountID uuid.UUID)
+}
+
+func asyncTokenRefreshCallback(
+	rootCtx context.Context,
+	evicter accountEvicter,
+	store accountRoleStore,
+	tickerMgr masterTickerRestarter,
+	registrar followerRegistrar,
+	logger *slog.Logger,
+) func(context.Context, uuid.UUID) error {
+	return func(_ context.Context, accountID uuid.UUID) error {
+		dispatchTokenRefreshedAsync(rootCtx, accountID, evicter, store, tickerMgr, registrar, logger)
+		return nil
+	}
 }
 
 // dispatchTokenRefreshedAsync evicts any cached broker synchronously and runs

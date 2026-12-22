@@ -48,7 +48,10 @@ type PortfolioSyncer struct {
 
 // defaultAPIFactory constructs a real godhan.Client with optional static proxy routing.
 func defaultAPIFactory(clientID, token string, proxyCfg *ProxyConfig) (SyncAPI, error) {
-	opts := BuildClientOptions(proxyCfg)
+	opts, err := BuildClientOptions(proxyCfg)
+	if err != nil {
+		return nil, fmt.Errorf("build dhan client options: %w", err)
+	}
 	return godhan.NewClient(clientID, token, opts...), nil
 }
 

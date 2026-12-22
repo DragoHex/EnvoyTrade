@@ -619,3 +619,31 @@ func (q *Queries) UpdateFollowLinkTerms(ctx context.Context, arg UpdateFollowLin
 	}
 	return result.RowsAffected(), nil
 }
+
+const activeMastersByBroker = `-- name: ActiveMastersByBroker :many
+SELECT id
+FROM accounts
+WHERE LOWER(broker) = LOWER($1) AND role = 'master' AND active = true AND deleted_at IS NULL
+ORDER BY created_at ASC
+LIMIT 2
+`
+
+func (q *Queries) ActiveMastersByBroker(ctx context.Context, broker string) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, activeMastersByBroker, broker)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

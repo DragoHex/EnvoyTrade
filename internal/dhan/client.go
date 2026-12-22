@@ -1,8 +1,13 @@
 package dhan
 
 import (
+	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
+
+	"envoytrade/internal/broker"
 
 	"github.com/DragoHex/godhan"
 )
@@ -20,23 +25,39 @@ func DefaultHTTPTransport() *http.Transport {
 	}
 }
 
-// DefaultHTTPClient constructs a standard HTTP client with DefaultHTTPTransport and a 15-second timeout.
+// DefaultHTTPClient returns a pooled direct HTTP client backed by broker.DefaultTransportPool (15s timeout).
 func DefaultHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout:   15 * time.Second,
-		Transport: DefaultHTTPTransport(),
-	}
+	return broker.DirectClient()
 }
 
-// BuildClientOptions constructs godhan functional options with a ForceAttemptHTTP2-enabled
-// base HTTP transport, ensuring proper HTTP/2 ALPN handling even when proxied through forward proxies.
-func BuildClientOptions(proxyCfg *ProxyConfig, extraOpts ...godhan.Option) []godhan.Option {
-	opts := []godhan.Option{
-		godhan.WithHTTPClient(DefaultHTTPClient()),
-	}
-	if proxyCfg != nil && proxyCfg.Host != "" {
-		opts = append(opts, godhan.WithProxy(*proxyCfg))
+// BuildClientOptions constructs godhan functional options with a pooled, ForceAttemptHTTP2-enabled
+// HTTP client for both direct and proxied egress so connections are reused across polls and orders.
+func BuildClientOptions(proxyCfg *ProxyConfig, extraOpts ...godhan.Option) ([]godhan.Option, error) {
+	var opts []godhan.Option
+	if proxyCfg != nil && strings.TrimSpace(proxyCfg.Host) != "" {
+		scheme := strings.TrimSpace(proxyCfg.Scheme)
+		if scheme == "" {
+			scheme = "https"
+		}
+		hostPort := strings.TrimSpace(proxyCfg.Host)
+		if proxyCfg.Port > 0 {
+			hostPort = fmt.Sprintf("%s:%d", hostPort, proxyCfg.Port)
+		}
+		u := &url.URL{
+			Scheme: scheme,
+			Host:   hostPort,
+		}
+		if proxyCfg.ClientID != "" || proxyCfg.ClientSecret != "" {
+			u.User = url.UserPassword(proxyCfg.ClientID, proxyCfg.ClientSecret)
+		}
+		pooled, err := broker.ClientForProxyURL(u.String())
+		if err != nil {
+			return nil, fmt.Errorf("build dhan proxy client: %w", err)
+		}
+		opts = append(opts, godhan.WithHTTPClient(pooled))
+	} else {
+		opts = append(opts, godhan.WithHTTPClient(DefaultHTTPClient()))
 	}
 	opts = append(opts, extraOpts...)
-	return opts
+	return opts, nil
 }

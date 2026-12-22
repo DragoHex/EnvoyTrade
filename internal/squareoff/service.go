@@ -10,6 +10,7 @@ import (
 
 	"envoytrade/internal/broker"
 	"envoytrade/internal/domain"
+	"envoytrade/internal/instrument"
 
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
@@ -148,15 +149,80 @@ func normalizeProduct(product string) string {
 	}
 }
 
+func canonicalSquareOffExchange(ex string) string {
+	switch strings.ToUpper(strings.TrimSpace(ex)) {
+	case "NSE_EQ", "NSE_CM":
+		return "NSE"
+	case "BSE_EQ", "BSE_CM":
+		return "BSE"
+	case "NSE_FO", "NSE_FNO", "NSEFO":
+		return "NFO"
+	case "BSE_FO", "BSE_FNO", "BSEFO":
+		return "BFO"
+	case "MCX_FO", "MCX_COMM", "NCO", "NSE_COMM":
+		return "MCX"
+	default:
+		return strings.ToUpper(strings.TrimSpace(ex))
+	}
+}
+
+// sameCanonicalSymbol reports whether two (exchange, symbol) pairs refer to the same
+// tradeable instrument across broker symbol conventions (e.g. SBIN-EQ vs SBIN,
+// NIFTY03NOV2621000PE vs NIFTY26N0321000PE vs NIFTY-03Nov2026-21000-PE).
+func sameCanonicalSymbol(exA, symA, exB, symB string) bool {
+	sA := strings.TrimSpace(symA)
+	sB := strings.TrimSpace(symB)
+	if sA == "" || sB == "" {
+		return false
+	}
+
+	cExA := canonicalSquareOffExchange(exA)
+	cExB := canonicalSquareOffExchange(exB)
+	if strings.EqualFold(sA, sB) {
+		if cExA != "" && cExB != "" {
+			return cExA == cExB
+		}
+		return true
+	}
+
+	if cExA == "" {
+		cExA = cExB
+	}
+	if cExB == "" {
+		cExB = cExA
+	}
+	if cExA == "" || cExB == "" {
+		return false
+	}
+
+	ca, errA := instrument.ParseCanonicalContract(cExA, sA)
+	cb, errB := instrument.ParseCanonicalContract(cExB, sB)
+	if errA != nil || errB != nil {
+		return false
+	}
+	if ca.HasDay && cb.HasDay {
+		return ca.CanonicalKey() == cb.CanonicalKey()
+	}
+	for _, ka := range ca.LookupKeys() {
+		for _, kb := range cb.LookupKeys() {
+			if ka == kb {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type positionFilter struct {
 	symbols         []string
+	exactExchange   string
 	exactInstrument string
 	exactProduct    string
 }
 
-func (f positionFilter) matchesSymbolAndProduct(symbol, product string) bool {
+func (f positionFilter) matchesSymbolAndProduct(exchange, symbol, product string) bool {
 	if f.exactInstrument != "" {
-		if !strings.EqualFold(strings.TrimSpace(symbol), f.exactInstrument) {
+		if !sameCanonicalSymbol(f.exactExchange, f.exactInstrument, exchange, symbol) {
 			return false
 		}
 		if f.exactProduct != "" {
@@ -169,7 +235,7 @@ func (f positionFilter) matchesSymbolAndProduct(symbol, product string) bool {
 
 func (f positionFilter) matchesOpenOrder(o broker.Order) bool {
 	if f.exactInstrument != "" {
-		if !strings.EqualFold(strings.TrimSpace(o.Tradingsymbol), f.exactInstrument) {
+		if !sameCanonicalSymbol(f.exactExchange, f.exactInstrument, o.Exchange, o.Tradingsymbol) {
 			return false
 		}
 		if f.exactProduct != "" && strings.TrimSpace(o.Product) != "" {
@@ -277,6 +343,18 @@ func (s *Service) ExitPosition(ctx context.Context, accountID uuid.UUID, req dom
 		}
 	}
 
+	var accByID map[uuid.UUID]domain.Account
+	if len(enabledIDs) > 0 {
+		followerAccs, accErr := s.store.Accounts(ctx, enabledIDs)
+		if accErr != nil {
+			return domain.SquareOffResult{}, fmt.Errorf("load follower accounts: %w", accErr)
+		}
+		accByID = make(map[uuid.UUID]domain.Account, len(followerAccs))
+		for _, fa := range followerAccs {
+			accByID[fa.ID] = fa
+		}
+	}
+
 	result := domain.SquareOffResult{
 		Action:            "position_exit",
 		Status:            "completed",
@@ -305,14 +383,6 @@ func (s *Service) ExitPosition(ctx context.Context, accountID uuid.UUID, req dom
 
 	// Model B: only cascade to enabled followers if Master actually exited at least one position.
 	if len(masterExits) > 0 && len(enabledIDs) > 0 {
-		followerAccs, accErr := s.store.Accounts(ctx, enabledIDs)
-		accByID := make(map[uuid.UUID]domain.Account, len(followerAccs))
-		if accErr == nil {
-			for _, fa := range followerAccs {
-				accByID[fa.ID] = fa
-			}
-		}
-
 		lotSizes := make(map[string]int, len(masterExits))
 		for _, me := range masterExits {
 			k := lotKey(me.Exchange, me.Tradingsymbol)
@@ -330,7 +400,12 @@ func (s *Service) ExitPosition(ctx context.Context, accountID uuid.UUID, req dom
 		for _, fID := range enabledIDs {
 			fAcc, ok := accByID[fID]
 			if !ok {
-				fAcc = domain.Account{ID: fID, Role: "follower", Enabled: true}
+				s.log().Error("squareoff: follower account missing from store; skipping cascade", "follower_id", fID)
+				mu.Lock()
+				result.Errors = append(result.Errors, fmt.Sprintf("follower %s: %v", fID, domain.ErrNotFound))
+				result.Status = "partial"
+				mu.Unlock()
+				continue
 			}
 			cf := decimal.NewFromFloat(1.0)
 			if fAcc.CloneFactor != nil {
@@ -359,7 +434,11 @@ func (s *Service) ExitPosition(ctx context.Context, accountID uuid.UUID, req dom
 						mu.Unlock()
 					}
 				}()
-				fRes, _, fErr := s.squareOffSingleAccountFiltered(ctx, target, true, "position_exit", filter, sc)
+				followerFilter := filter
+				if len(masterExits) == 1 {
+					followerFilter.exactExchange = masterExits[0].Exchange
+				}
+				fRes, _, fErr := s.squareOffSingleAccountFiltered(ctx, target, true, "position_exit", followerFilter, sc)
 				mu.Lock()
 				defer mu.Unlock()
 				if fErr != nil {
@@ -415,13 +494,13 @@ func (sc *followerExitScale) computeFollowerExitQty(p broker.Position) (int, int
 	var matched *exitedPosition
 	for i := range sc.masterExits {
 		me := &sc.masterExits[i]
-		if !strings.EqualFold(strings.TrimSpace(me.Tradingsymbol), strings.TrimSpace(p.Tradingsymbol)) {
-			continue
-		}
 		if normalizeProduct(me.Product) != normalizeProduct(p.Product) {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(me.Exchange), strings.TrimSpace(p.Exchange)) {
+		if !sameCanonicalSymbol(me.Exchange, me.Tradingsymbol, p.Exchange, p.Tradingsymbol) {
+			continue
+		}
+		if canonicalSquareOffExchange(me.Exchange) == canonicalSquareOffExchange(p.Exchange) {
 			matched = me
 			break
 		}
@@ -514,7 +593,7 @@ func (s *Service) squareOffSingleAccountFiltered(
 
 	// 2. Place opposite market counter-orders for matching live positions
 	for _, p := range positions {
-		if p.Quantity == 0 || !filter.matchesSymbolAndProduct(p.Tradingsymbol, p.Product) {
+		if p.Quantity == 0 || !filter.matchesSymbolAndProduct(p.Exchange, p.Tradingsymbol, p.Product) {
 			continue
 		}
 

@@ -3,6 +3,7 @@ module envoytrade
 go 1.27.1
 
 require (
+	github.com/DragoHex/goangelone v0.2.1
 	github.com/DragoHex/godhan v0.1.5
 	github.com/DragoHex/gokotakneo v0.2.11
 	github.com/google/uuid v1.6.0

@@ -223,13 +223,37 @@ describe('AccountQuotaPopover', () => {
 
     expect(screen.getByText('Zerodha Kite')).toBeInTheDocument()
     expect(screen.getByText('1 / 3')).toBeInTheDocument()
-    // Dhan and Kotak Neo limit are 0 -> MUST show 0 / 0, NEVER 0 / ∞
+    // Dhan, Kotak Neo, and Angel One limits are 0 -> MUST show 0 / 0, NEVER 0 / ∞
     expect(screen.getByText('Dhan')).toBeInTheDocument()
     expect(screen.getByText('Kotak Neo')).toBeInTheDocument()
-    expect(screen.getAllByText('0 / 0')).toHaveLength(2)
+    expect(screen.getByText('Angel One')).toBeInTheDocument()
+    expect(screen.getAllByText('0 / 0')).toHaveLength(3)
     expect(screen.getByText('Generalist')).toBeInTheDocument()
     expect(screen.getByText('0 / 2')).toBeInTheDocument()
     expect(screen.getByText('Total Accounts')).toBeInTheDocument()
     expect(screen.getAllByText('1 / 5')).toHaveLength(2)
+  })
+
+  it('does not leak kotak limits or usage into Angel One when angelone key is absent', async () => {
+    render(() => (
+      <AccountQuotaPopover
+        maxAccounts={5}
+        usedAccounts={1}
+        brokerLimits={{ kite: 2, kotak: 3, general: 0 }}
+        brokerUsed={{ kite: 0, kotak: 1 }}
+      />
+    ))
+
+    fireEvent.click(screen.getByRole('button', { name: /View Account Quota/i }))
+
+    await waitFor(() => {
+      expect(screen.getByRole('dialog', { name: /Account Quota Breakdown/i })).toBeInTheDocument()
+    })
+
+    expect(screen.getByText('Kotak Neo')).toBeInTheDocument()
+    expect(screen.getByText('1 / 3')).toBeInTheDocument()
+    expect(screen.getByText('Angel One')).toBeInTheDocument()
+    // Dhan (0/0), Angel One (0/0), and Generalist (0/0) show 0 / 0 — Angel One must NOT mirror Kotak's 1 / 3
+    expect(screen.getAllByText('0 / 0')).toHaveLength(3)
   })
 })
