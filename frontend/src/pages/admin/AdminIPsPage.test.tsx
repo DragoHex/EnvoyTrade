@@ -1,4 +1,4 @@
-import { render, screen, waitFor, fireEvent } from '@solidjs/testing-library'
+import { render, screen, waitFor, fireEvent, within } from '@solidjs/testing-library'
 import { Router, Route } from '@solidjs/router'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { AdminIPsPage } from './AdminIPsPage'
@@ -654,8 +654,9 @@ describe('AdminIPsPage', () => {
     await waitFor(() => {
       expect(screen.getByText('Whitelisted Brokers')).toBeInTheDocument()
     })
-    expect(screen.getByText('Zerodha')).toBeInTheDocument()
-    expect(screen.getByText('TestBroker')).toBeInTheDocument()
+    const table = screen.getByRole('table')
+    expect(within(table).getByText('Zerodha')).toBeInTheDocument()
+    expect(within(table).getByText('TestBroker')).toBeInTheDocument()
 
     // 2. Open Add IP modal and check Whitelisted Brokers field
     const addBtn = screen.getByRole('button', { name: '+ Add IP' })
@@ -899,13 +900,180 @@ Plan: QUARTERLY`
     expect(addBtn).not.toBeDisabled()
 
     // Preview assertions
-    expect(screen.getByText(/2401:c080:2400:16b8:7c15:2ea3:64b6:5a00/)).toBeInTheDocument()
-    expect(screen.getByText(/Kotak/)).toBeInTheDocument()
+    expect(within(addDialog).getByText(/2401:c080:2400:16b8:7c15:2ea3:64b6:5a00/)).toBeInTheDocument()
+    expect(within(addDialog).getByText(/Kotak/)).toBeInTheDocument()
 
     fireEvent.click(addBtn)
 
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith(sampleConfig)
+    })
+  })
+
+  describe('broker-based IP filtering', () => {
+    const brokerPoolIPs: api.AdminProxyIP[] = [
+      {
+        ...mockIPsResponse.ips[0],
+        ipAddress: '10.0.0.1',
+        ipType: 'ipv4',
+        whitelistedBrokers: 'Zerodha',
+        expiryStatus: 'active',
+      },
+      {
+        ...mockIPsResponse.ips[1],
+        ipAddress: '2401:c080::10',
+        ipType: 'ipv6',
+        whitelistedBrokers: 'Angel Broking',
+        expiryStatus: 'active',
+      },
+      {
+        ...mockIPsResponse.ips[0],
+        ipAddress: '10.0.0.2',
+        ipType: 'ipv4',
+        whitelistedBrokers: 'Zerodha, AngelOne',
+        expiryStatus: 'expiring_soon',
+      },
+      {
+        ...mockIPsResponse.ips[1],
+        ipAddress: '2401:c080::20',
+        ipType: 'ipv6',
+        whitelistedBrokers: 'Kotak Neo',
+        expiryStatus: 'active',
+      },
+      {
+        ...mockIPsResponse.ips[0],
+        ipAddress: '10.0.0.3',
+        ipType: 'ipv4',
+        whitelistedBrokers: '',
+        expiryStatus: 'active',
+      },
+    ]
+
+    it('canonicalizes broker keys and matches aliases, multi-broker lists, and unrestricted IPs', async () => {
+      const { canonicalBrokerFilterKey, matchesBrokerFilter, getBrokerFilterOptions } = await import('./AdminIPsPage')
+
+      expect(canonicalBrokerFilterKey('Angel Broking')).toBe('angelone')
+      expect(canonicalBrokerFilterKey('AngelOne')).toBe('angelone')
+      expect(canonicalBrokerFilterKey('Kotak Neo')).toBe('kotak')
+      expect(canonicalBrokerFilterKey('kite')).toBe('zerodha')
+
+      expect(matchesBrokerFilter(brokerPoolIPs[0], 'all')).toBe(true)
+      expect(matchesBrokerFilter(brokerPoolIPs[0], 'Zerodha')).toBe(true)
+      expect(matchesBrokerFilter(brokerPoolIPs[1], 'AngelOne')).toBe(true)
+      expect(matchesBrokerFilter(brokerPoolIPs[2], 'AngelOne')).toBe(true)
+      expect(matchesBrokerFilter(brokerPoolIPs[3], 'Kotak')).toBe(true)
+      expect(matchesBrokerFilter(brokerPoolIPs[4], 'AngelOne')).toBe(false)
+      expect(matchesBrokerFilter(brokerPoolIPs[4], 'unrestricted')).toBe(true)
+      expect(matchesBrokerFilter(brokerPoolIPs[0], 'unrestricted')).toBe(false)
+
+      const customIps: api.AdminProxyIP[] = [
+        ...brokerPoolIPs,
+        { ...brokerPoolIPs[0], ipAddress: '10.0.0.4', whitelistedBrokers: 'Groww' },
+      ]
+      const opts = getBrokerFilterOptions(customIps)
+      expect(opts.some((o) => o.value === 'all')).toBe(true)
+      expect(opts.some((o) => o.value === 'AngelOne')).toBe(true)
+      expect(opts.some((o) => o.value === 'unrestricted')).toBe(true)
+      expect(opts.some((o) => o.value === 'Groww' && o.label === 'Groww')).toBe(true)
+      // Aliases already covered by known brokers should not create duplicates
+      expect(opts.filter((o) => o.value === 'Angel Broking')).toHaveLength(0)
+    })
+
+    it('filters by broker, composes with pill filters, and shows empty state when no IPs match', async () => {
+      vi.spyOn(api, 'getAdminProxyIPs').mockResolvedValue({
+        ips: brokerPoolIPs,
+        stats: { ...mockIPsResponse.stats, totalCount: brokerPoolIPs.length },
+      })
+
+      renderIPsPage()
+
+      await waitFor(() => {
+        expect(screen.getByText('10.0.0.1')).toBeInTheDocument()
+      })
+
+      const brokerSelect = screen.getByLabelText('Filter by broker') as HTMLSelectElement
+      expect(brokerSelect.value).toBe('all')
+
+      // Filter by AngelOne -> matches 'Angel Broking' and 'Zerodha, AngelOne'
+      fireEvent.change(brokerSelect, { target: { value: 'AngelOne' } })
+      expect(screen.queryByText('10.0.0.1')).not.toBeInTheDocument()
+      expect(screen.getByText('2401:c080::10')).toBeInTheDocument()
+      expect(screen.getByText('10.0.0.2')).toBeInTheDocument()
+      expect(screen.queryByText('2401:c080::20')).not.toBeInTheDocument()
+      expect(screen.queryByText('10.0.0.3')).not.toBeInTheDocument()
+
+      // Compose with IPv6 pill -> only 2401:c080::10 remains
+      fireEvent.click(screen.getByRole('button', { name: 'IPv6' }))
+      expect(screen.getByText('2401:c080::10')).toBeInTheDocument()
+      expect(screen.queryByText('10.0.0.2')).not.toBeInTheDocument()
+
+      // Switch back to All IPs pill and filter by Unrestricted
+      fireEvent.click(screen.getByRole('button', { name: 'All IPs' }))
+      fireEvent.change(brokerSelect, { target: { value: 'unrestricted' } })
+      expect(screen.getByText('10.0.0.3')).toBeInTheDocument()
+      expect(screen.queryByText('10.0.0.1')).not.toBeInTheDocument()
+      expect(screen.queryByText('2401:c080::10')).not.toBeInTheDocument()
+
+      // Negative case: Dhan has 0 IPs -> empty state
+      fireEvent.change(brokerSelect, { target: { value: 'Dhan' } })
+      expect(screen.getByText(/No proxy IPs found matching filter/i)).toBeInTheDocument()
+    })
+
+    it('resets pagination to page 1 when broker filter changes', async () => {
+      const manyIPs: api.AdminProxyIP[] = Array.from({ length: 25 }, (_, i) => ({
+        ...mockIPsResponse.ips[0],
+        ipAddress: `10.1.0.${i + 1}`,
+        whitelistedBrokers: i < 22 ? 'Zerodha' : 'Dhan',
+      }))
+
+      vi.spyOn(api, 'getAdminProxyIPs').mockResolvedValue({
+        ips: manyIPs,
+        stats: { ...mockIPsResponse.stats, totalCount: manyIPs.length },
+      })
+
+      renderIPsPage()
+
+      await waitFor(() => {
+        expect(screen.getByText('10.1.0.1')).toBeInTheDocument()
+      })
+
+      // Navigate to page 2
+      fireEvent.click(screen.getByRole('button', { name: /Next/i }))
+      expect(screen.getByText('10.1.0.21')).toBeInTheDocument()
+      expect(screen.queryByText('10.1.0.1')).not.toBeInTheDocument()
+
+      // Change broker filter -> resets to page 1 showing Dhan IPs
+      const brokerSelect = screen.getByLabelText('Filter by broker') as HTMLSelectElement
+      fireEvent.change(brokerSelect, { target: { value: 'Dhan' } })
+      expect(screen.getByText('10.1.0.23')).toBeInTheDocument()
+    })
+
+    it('renders selected broker icon in the filter trigger when a specific broker is selected', async () => {
+      vi.spyOn(api, 'getAdminProxyIPs').mockResolvedValue({
+        ips: brokerPoolIPs,
+        stats: { ...mockIPsResponse.stats, totalCount: brokerPoolIPs.length },
+      })
+
+      renderIPsPage()
+
+      await waitFor(() => {
+        expect(screen.getByText('10.0.0.1')).toBeInTheDocument()
+      })
+
+      const brokerSelect = screen.getByLabelText('Filter by broker') as HTMLSelectElement
+      const triggerContainer = brokerSelect.closest('.admin-ips-broker-select')!
+      const triggerBtn = triggerContainer.querySelector('[role="button"]')!
+
+      // Initially 'all' -> no BrokerLogo in trigger
+      expect(triggerBtn.querySelector('.broker-logo-wrap')).toBeNull()
+
+      // Select AngelOne -> BrokerLogo rendered in trigger
+      fireEvent.change(brokerSelect, { target: { value: 'AngelOne' } })
+      expect(triggerBtn.querySelector('.broker-logo-wrap')).not.toBeNull()
+
+      // Select unrestricted -> no BrokerLogo in trigger
+      fireEvent.change(brokerSelect, { target: { value: 'unrestricted' } })
+      expect(triggerBtn.querySelector('.broker-logo-wrap')).toBeNull()
     })
   })
 })

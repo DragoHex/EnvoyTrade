@@ -17,7 +17,7 @@ import {
 import { SyncIcon, EditIcon, TrashIcon } from '../../components/icons'
 import { Skeleton } from '../../components/Skeleton'
 import { BrokerLogo } from '../../components/BrokerLogo'
-import { ThemedSelect } from '../../components/ThemedSelect'
+import { ThemedSelect, type ThemedSelectOption } from '../../components/ThemedSelect'
 import { ThemedNumberInput } from '../../components/ThemedNumberInput'
 import { useEscapeKey } from '../../utils/useEscapeKey'
 
@@ -84,25 +84,83 @@ export function getWhitelistedBrokerSelectOptions(currentVal?: string) {
   return options
 }
 
+export function canonicalBrokerFilterKey(raw: string): string {
+  const lower = raw.trim().toLowerCase()
+  if (!lower) return ''
+  if (lower === 'zerodha' || lower === 'kite') return 'zerodha'
+  if (lower === 'kotak' || lower === 'kotakneo' || lower === 'kotak neo') return 'kotak'
+  if (ANGEL_BROKER_ALIASES.has(lower)) return 'angelone'
+  if (lower === 'dhan') return 'dhan'
+  if (lower === 'testbroker' || lower === 'test-broker' || lower === 'test_broker') return 'testbroker'
+  return lower
+}
+
+export function matchesBrokerFilter(ip: AdminProxyIP, brokerFilter: string): boolean {
+  const f = brokerFilter.trim()
+  if (!f || f === 'all') return true
+  const raw = ip.whitelistedBrokers?.trim() ?? ''
+  if (f === 'unrestricted') return raw === ''
+  if (!raw) return false
+  const targetKey = canonicalBrokerFilterKey(f)
+  return raw
+    .split(',')
+    .map((s) => canonicalBrokerFilterKey(s))
+    .filter(Boolean)
+    .some((k) => k === targetKey)
+}
+
+export function getBrokerFilterOptions(ips: AdminProxyIP[]): ThemedSelectOption[] {
+  const options: ThemedSelectOption[] = [
+    { value: 'all', label: 'All Brokers' },
+    { value: 'Zerodha', label: 'Zerodha', icon: (p) => <BrokerLogo broker="Zerodha" size={14} class={p.class} /> },
+    { value: 'Dhan', label: 'Dhan', icon: (p) => <BrokerLogo broker="Dhan" size={14} class={p.class} /> },
+    { value: 'Kotak', label: 'Kotak Neo', icon: (p) => <BrokerLogo broker="Kotak" size={14} class={p.class} /> },
+    { value: 'AngelOne', label: 'Angel One', icon: (p) => <BrokerLogo broker="AngelOne" size={14} class={p.class} /> },
+    { value: 'TestBroker', label: 'TestBroker', icon: (p) => <BrokerLogo broker="TestBroker" size={14} class={p.class} /> },
+    { value: 'unrestricted', label: 'Unrestricted (All)', badge: { text: 'Shared', variant: 'slate' } },
+  ]
+  const seenKeys = new Set(
+    options
+      .filter((o) => o.value !== 'all' && o.value !== 'unrestricted')
+      .map((o) => canonicalBrokerFilterKey(o.value))
+  )
+  for (const ip of ips) {
+    const raw = ip.whitelistedBrokers?.trim()
+    if (!raw) continue
+    for (const token of raw.split(',').map((s) => s.trim()).filter(Boolean)) {
+      const key = canonicalBrokerFilterKey(token)
+      if (!key || seenKeys.has(key)) continue
+      seenKeys.add(key)
+      options.splice(options.length - 1, 0, {
+        value: token,
+        label: token,
+        icon: (p) => <BrokerLogo broker={token} size={14} class={p.class} />,
+      })
+    }
+  }
+  return options
+}
+
 export function AdminIPsPage() {
   const [allIps, setAllIps] = createSignal<AdminProxyIP[]>([])
   const [stats, setStats] = createSignal<ProxyIPStats | null>(null)
   const [loading, setLoading] = createSignal(true)
   const [refreshing, setRefreshing] = createSignal(false)
   const [activeFilter, setActiveFilter] = createSignal<string>('all')
+  const [brokerFilter, setBrokerFilter] = createSignal<string>('all')
   const [error, setError] = createSignal<string | null>(null)
 
   // Derived in-memory filtered list (zero network latency, zero DB queries)
   const filteredIps = () => {
     const f = activeFilter()
-    const list = allIps()
-    if (f === 'all') return list
-    if (f === 'active') return list.filter((ip) => ip.expiryStatus === 'active')
-    if (f === 'expiring_soon') return list.filter((ip) => ip.expiryStatus === 'expiring_soon')
-    if (f === 'expired') return list.filter((ip) => ip.expiryStatus === 'expired')
-    if (f === 'ipv4') return list.filter((ip) => ip.ipType.toLowerCase() === 'ipv4')
-    if (f === 'ipv6') return list.filter((ip) => ip.ipType.toLowerCase() === 'ipv6')
-    return list
+    const bf = brokerFilter()
+    let list = allIps()
+    if (f === 'active') list = list.filter((ip) => ip.expiryStatus === 'active')
+    else if (f === 'expiring_soon') list = list.filter((ip) => ip.expiryStatus === 'expiring_soon')
+    else if (f === 'expired') list = list.filter((ip) => ip.expiryStatus === 'expired')
+    else if (f === 'ipv4') list = list.filter((ip) => ip.ipType.toLowerCase() === 'ipv4')
+    else if (f === 'ipv6') list = list.filter((ip) => ip.ipType.toLowerCase() === 'ipv6')
+    return list.filter((ip) => matchesBrokerFilter(ip, bf))
   }
 
   // Pagination state (20 IPs / page)
@@ -216,6 +274,11 @@ export function AdminIPsPage() {
 
   const setFilter = (f: string) => {
     setActiveFilter(f)
+    setPage(1)
+  }
+
+  const setBrokerFilterAndResetPage = (bf: string) => {
+    setBrokerFilter(bf)
     setPage(1)
   }
 
@@ -711,49 +774,70 @@ export function AdminIPsPage() {
 
       {/* Filter and Action Bar */}
       <div class="admin-filter-bar">
-        <div class="filter-pills">
-          <button
-            type="button"
-            classList={{ 'filter-pill': true, active: activeFilter() === 'all' }}
-            onClick={() => setFilter('all')}
-          >
-            All IPs
-          </button>
-          <button
-            type="button"
-            classList={{ 'filter-pill': true, active: activeFilter() === 'active' }}
-            onClick={() => setFilter('active')}
-          >
-            Active
-          </button>
-          <button
-            type="button"
-            classList={{ 'filter-pill': true, active: activeFilter() === 'expiring_soon' }}
-            onClick={() => setFilter('expiring_soon')}
-          >
-            Expiring Soon
-          </button>
-          <button
-            type="button"
-            classList={{ 'filter-pill': true, active: activeFilter() === 'expired' }}
-            onClick={() => setFilter('expired')}
-          >
-            Expired
-          </button>
-          <button
-            type="button"
-            classList={{ 'filter-pill': true, active: activeFilter() === 'ipv4' }}
-            onClick={() => setFilter('ipv4')}
-          >
-            IPv4
-          </button>
-          <button
-            type="button"
-            classList={{ 'filter-pill': true, active: activeFilter() === 'ipv6' }}
-            onClick={() => setFilter('ipv6')}
-          >
-            IPv6
-          </button>
+        <div class="admin-ips-filter-controls">
+          <div class="admin-ips-broker-select">
+            <ThemedSelect
+              id="filter-proxy-broker"
+              aria-label="Filter by broker"
+              compact
+              value={brokerFilter()}
+              onChange={setBrokerFilterAndResetPage}
+              options={getBrokerFilterOptions(allIps())}
+              prefix={
+                <>
+                  <span class="admin-ips-broker-prefix">Broker:</span>
+                  <Show when={brokerFilter() !== 'all' && brokerFilter() !== 'unrestricted'}>
+                    <BrokerLogo broker={brokerFilter()} size={14} />
+                  </Show>
+                </>
+              }
+            />
+          </div>
+          <span class="admin-ips-filter-divider" aria-hidden="true" />
+          <div class="filter-pills">
+            <button
+              type="button"
+              classList={{ 'filter-pill': true, active: activeFilter() === 'all' }}
+              onClick={() => setFilter('all')}
+            >
+              All IPs
+            </button>
+            <button
+              type="button"
+              classList={{ 'filter-pill': true, active: activeFilter() === 'active' }}
+              onClick={() => setFilter('active')}
+            >
+              Active
+            </button>
+            <button
+              type="button"
+              classList={{ 'filter-pill': true, active: activeFilter() === 'expiring_soon' }}
+              onClick={() => setFilter('expiring_soon')}
+            >
+              Expiring Soon
+            </button>
+            <button
+              type="button"
+              classList={{ 'filter-pill': true, active: activeFilter() === 'expired' }}
+              onClick={() => setFilter('expired')}
+            >
+              Expired
+            </button>
+            <button
+              type="button"
+              classList={{ 'filter-pill': true, active: activeFilter() === 'ipv4' }}
+              onClick={() => setFilter('ipv4')}
+            >
+              IPv4
+            </button>
+            <button
+              type="button"
+              classList={{ 'filter-pill': true, active: activeFilter() === 'ipv6' }}
+              onClick={() => setFilter('ipv6')}
+            >
+              IPv6
+            </button>
+          </div>
         </div>
 
         <div class="admin-ips-filter-actions">
