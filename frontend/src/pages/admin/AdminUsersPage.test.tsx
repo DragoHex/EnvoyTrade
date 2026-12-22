@@ -1,4 +1,4 @@
-import { render, screen, waitFor, fireEvent } from '@solidjs/testing-library'
+import { render, screen, waitFor, fireEvent, within } from '@solidjs/testing-library'
 import { Router, Route } from '@solidjs/router'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { AdminUsersPage } from './AdminUsersPage'
@@ -498,5 +498,78 @@ describe('AdminUsersPage', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /Reset Password/i })).not.toBeInTheDocument()
     })
+  })
+
+  it('disables Delete button for admin users and deletes regular user after confirmation', async () => {
+    vi.spyOn(api, 'getAdminUsers').mockResolvedValue(mockUsersResponse)
+    const deleteSpy = vi.spyOn(api, 'deleteAdminUser').mockResolvedValue({ status: 'ok' })
+    renderUsersPage()
+
+    await waitFor(() => {
+      expect(screen.getByText('traderuser')).toBeInTheDocument()
+    })
+
+    const deleteBtns = screen.getAllByRole('button', { name: /Delete User/i })
+    expect(deleteBtns).toHaveLength(2)
+    // First row is admin -> disabled
+    expect(deleteBtns[0]).toBeDisabled()
+    // Second row is regular user -> enabled
+    expect(deleteBtns[1]).not.toBeDisabled()
+
+    fireEvent.click(deleteBtns[1])
+    const dialog = await screen.findByRole('dialog', { name: /Delete Platform User/i })
+    expect(dialog).toBeInTheDocument()
+    expect(screen.getByText(/@traderuser/)).toBeInTheDocument()
+
+    const confirmBtn = within(dialog).getByRole('button', { name: /^Delete User$/i })
+    fireEvent.click(confirmBtn)
+
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledWith('22222222-2222-2222-2222-222222222222')
+    })
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /Delete Platform User/i })).not.toBeInTheDocument()
+      expect(screen.queryByText('traderuser')).not.toBeInTheDocument()
+    })
+  })
+
+  it('closes delete user modal on Escape key without calling API and surfaces error on failure', async () => {
+    vi.spyOn(api, 'getAdminUsers').mockResolvedValue(mockUsersResponse)
+    const deleteSpy = vi.spyOn(api, 'deleteAdminUser').mockRejectedValue(new Error('cannot delete user'))
+    renderUsersPage()
+
+    await waitFor(() => {
+      expect(screen.getByText('traderuser')).toBeInTheDocument()
+    })
+
+    const deleteBtns = screen.getAllByRole('button', { name: /Delete User/i })
+    fireEvent.click(deleteBtns[1])
+    await waitFor(() => {
+      expect(screen.getByRole('dialog', { name: /Delete Platform User/i })).toBeInTheDocument()
+    })
+
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /Delete Platform User/i })).not.toBeInTheDocument()
+    })
+    expect(deleteSpy).not.toHaveBeenCalled()
+
+    // Re-open and test failure handling inside modal + reset on re-open
+    fireEvent.click(deleteBtns[1])
+    const dialog2 = await screen.findByRole('dialog', { name: /Delete Platform User/i })
+    fireEvent.click(within(dialog2).getByRole('button', { name: /^Delete User$/i }))
+    await waitFor(() => {
+      expect(within(dialog2).getByText('cannot delete user')).toBeInTheDocument()
+    })
+    expect(screen.getByText('traderuser')).toBeInTheDocument()
+
+    // Close and re-open clears stale delete error
+    fireEvent.click(within(dialog2).getByRole('button', { name: /Cancel/i }))
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /Delete Platform User/i })).not.toBeInTheDocument()
+    })
+    fireEvent.click(deleteBtns[1])
+    const dialog3 = await screen.findByRole('dialog', { name: /Delete Platform User/i })
+    expect(within(dialog3).queryByText('cannot delete user')).not.toBeInTheDocument()
   })
 })

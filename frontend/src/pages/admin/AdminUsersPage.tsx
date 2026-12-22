@@ -7,10 +7,11 @@ import {
   patchAdminUser,
   getAdminUserSessions,
   deleteAdminUserSessions,
+  deleteAdminUser,
   type UserSummary,
   type Session,
 } from '../../api'
-import { SyncIcon, EditIcon, LogoutIcon } from '../../components/icons'
+import { SyncIcon, EditIcon, LogoutIcon, TrashIcon } from '../../components/icons'
 import { Skeleton } from '../../components/Skeleton'
 import { ThemedSelect } from '../../components/ThemedSelect'
 import { ThemedNumberInput } from '../../components/ThemedNumberInput'
@@ -106,6 +107,12 @@ export function AdminUsersPage() {
   const [sessionsLoading, setSessionsLoading] = createSignal(false)
   const [revokeSubmitting, setRevokeSubmitting] = createSignal(false)
 
+  // Delete User Modal state
+  const [deleteModalOpen, setDeleteModalOpen] = createSignal(false)
+  const [userToDelete, setUserToDelete] = createSignal<UserSummary | null>(null)
+  const [deleteError, setDeleteError] = createSignal<string | null>(null)
+  const [deleteSubmitting, setDeleteSubmitting] = createSignal(false)
+
   // Escape key handlers for admin user modals
   useEscapeKey({
     enabled: createModalOpen,
@@ -129,6 +136,12 @@ export function AdminUsersPage() {
     enabled: sessionsModalOpen,
     canDismiss: () => !revokeSubmitting(),
     onEscape: () => setSessionsModalOpen(false),
+  })
+
+  useEscapeKey({
+    enabled: () => deleteModalOpen() && !!userToDelete(),
+    canDismiss: () => !deleteSubmitting(),
+    onEscape: () => setDeleteModalOpen(false),
   })
 
 
@@ -281,6 +294,31 @@ export function AdminUsersPage() {
       setError(err?.message || 'Failed to revoke sessions')
     } finally {
       setRevokeSubmitting(false)
+    }
+  }
+
+  const openDeleteModal = (u: UserSummary) => {
+    if (u.role === 'admin') return
+    setUserToDelete(u)
+    setDeleteError(null)
+    setDeleteModalOpen(true)
+  }
+
+  const handleDeleteUserSubmit = async () => {
+    const target = userToDelete()
+    if (!target) return
+    setDeleteSubmitting(true)
+    setDeleteError(null)
+    try {
+      await deleteAdminUser(target.id)
+      setUsers((prev) => prev.filter((item) => item.id !== target.id))
+      setTotal((prev) => Math.max(0, prev - 1))
+      setDeleteModalOpen(false)
+      setUserToDelete(null)
+    } catch (err: any) {
+      setDeleteError(err?.message || 'Failed to delete user')
+    } finally {
+      setDeleteSubmitting(false)
     }
   }
 
@@ -559,6 +597,20 @@ export function AdminUsersPage() {
                             >
                               <span style={{ 'font-size': '0.75rem', 'font-weight': 700 }}>{u.sessionCount}</span>
                               <LogoutIcon />
+                            </button>
+                            <button
+                              type="button"
+                              class="icon-button icon-button-danger"
+                              disabled={u.role === 'admin'}
+                              onClick={() => openDeleteModal(u)}
+                              aria-label="Delete User"
+                              title={u.role === 'admin' ? 'Admin accounts cannot be deleted' : 'Delete User'}
+                              style={{
+                                opacity: u.role === 'admin' ? 0.4 : 1,
+                                cursor: u.role === 'admin' ? 'not-allowed' : 'pointer',
+                              }}
+                            >
+                              <TrashIcon />
                             </button>
                           </div>
                         </td>
@@ -1063,6 +1115,82 @@ export function AdminUsersPage() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      </Show>
+
+      {/* Delete User Confirmation Modal */}
+      <Show when={deleteModalOpen() && userToDelete()}>
+        <div
+          class="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete Platform User"
+          onClick={() => {
+            if (!deleteSubmitting()) setDeleteModalOpen(false)
+          }}
+        >
+          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div class="modal-header-row">
+              <h3 style={{ margin: 0, 'font-size': '1.15rem', 'font-weight': 600 }}>
+                Delete Platform User
+              </h3>
+              <button
+                type="button"
+                class="drawer-close"
+                onClick={() => setDeleteModalOpen(false)}
+                disabled={deleteSubmitting()}
+                aria-label="Close"
+              >
+                &times;
+              </button>
+            </div>
+            <div class="modal-body">
+              <Show when={deleteError()}>
+                <div
+                  role="alert"
+                  style={{
+                    padding: '0.6rem 0.8rem',
+                    background: 'rgba(239, 68, 68, 0.1)',
+                    color: '#ef4444',
+                    'border-radius': '6px',
+                    'font-size': '0.85rem',
+                    'margin-bottom': '0.75rem',
+                  }}
+                >
+                  {deleteError()}
+                </div>
+              </Show>
+              <p style={{ margin: '0 0 0.6rem 0', color: 'var(--color-text)' }}>
+                Delete <strong>@{userToDelete()!.username}</strong>? ({userToDelete()!.email})
+              </p>
+              <p style={{ margin: 0, 'font-size': '0.85rem', color: 'var(--color-text-secondary)', 'line-height': 1.5 }}>
+                <Show
+                  when={userToDelete()!.accountCount > 0}
+                  fallback="Signs out all active sessions immediately. This cannot be undone."
+                >
+                  Signs out all active sessions, disconnects {userToDelete()!.accountCount} linked broker {userToDelete()!.accountCount === 1 ? 'account' : 'accounts'}, stops copy-trading groups, and frees assigned proxy IPs. This cannot be undone.
+                </Show>
+              </p>
+            </div>
+            <div class="modal-footer">
+              <button
+                type="button"
+                class="btn-secondary"
+                onClick={() => setDeleteModalOpen(false)}
+                disabled={deleteSubmitting()}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                class="btn-danger"
+                onClick={handleDeleteUserSubmit}
+                disabled={deleteSubmitting()}
+              >
+                {deleteSubmitting() ? 'Deleting...' : 'Delete User'}
+              </button>
+            </div>
           </div>
         </div>
       </Show>

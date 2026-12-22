@@ -319,6 +319,7 @@ func (q *Queries) MasterActive(ctx context.Context, id uuid.UUID) (bool, error) 
 const reactivateAccountWithCredentials = `-- name: ReactivateAccountWithCredentials :one
 UPDATE accounts
 SET deleted_at = NULL,
+    user_id = COALESCE(user_id, $9::uuid),
     name = $2,
     role = $3,
     api_key = $4,
@@ -344,6 +345,7 @@ type ReactivateAccountWithCredentialsParams struct {
 	IpAddress           string
 	EncryptedPassword   string
 	EncryptedTotpSecret string
+	UserID              *uuid.UUID
 }
 
 func (q *Queries) ReactivateAccountWithCredentials(ctx context.Context, arg ReactivateAccountWithCredentialsParams) (uuid.UUID, error) {
@@ -356,6 +358,7 @@ func (q *Queries) ReactivateAccountWithCredentials(ctx context.Context, arg Reac
 		arg.IpAddress,
 		arg.EncryptedPassword,
 		arg.EncryptedTotpSecret,
+		arg.UserID,
 	)
 	var id uuid.UUID
 	err := row.Scan(&id)

@@ -21,6 +21,7 @@ import {
   putAdminProxyIP,
   testAdminProxyIP,
   getAdminUsers,
+  deleteAdminUser,
   getKillSwitchStatus,
   getAdminUserAccounts,
   getAdminOrderIssues,
@@ -460,6 +461,17 @@ describe('api client', () => {
     const res2 = await getAdminOrderIssues(50, 0)
     expect(res2.issues).toHaveLength(1)
     expect(res2.total).toBe(1)
+  })
+
+  it('deleteAdminUser sends DELETE /api/v1/admin/users/:id', async () => {
+    const fakeRes = { status: 'ok' }
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify(fakeRes), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    )
+    const res = await deleteAdminUser('u-del-1')
+    expect(res).toEqual(fakeRes)
+    expect((globalThis.fetch as any).mock.calls[0][0]).toBe('/api/v1/admin/users/u-del-1')
+    expect((globalThis.fetch as any).mock.calls[0][1]?.method).toBe('DELETE')
   })
 })
 

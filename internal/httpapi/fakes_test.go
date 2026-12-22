@@ -127,8 +127,12 @@ type stubStore struct {
 	userSessionsErr   error
 	revokeSessionsN   int64
 	revokeSessionsErr error
+	deleteUserIDs     []uuid.UUID
+	deleteUserErr     error
+	deleteUserArgs    []uuid.UUID
 
 	usersByID           map[uuid.UUID]*domain.User
+	getUserByIDErr      error
 	accountsByUserID    map[uuid.UUID][]domain.Account
 	accountsByUserIDErr error
 
@@ -442,6 +446,9 @@ func (s *stubStore) GetUserByUsername(_ context.Context, _ string) (*domain.User
 }
 
 func (s *stubStore) GetUserByID(_ context.Context, id uuid.UUID) (*domain.User, error) {
+	if s.getUserByIDErr != nil {
+		return nil, s.getUserByIDErr
+	}
 	if s.usersByID != nil {
 		if u, ok := s.usersByID[id]; ok {
 			return u, nil
@@ -593,6 +600,14 @@ func (s *stubStore) RevokeAllUserSessions(_ context.Context, userID uuid.UUID) (
 		return 0, s.revokeSessionsErr
 	}
 	return s.revokeSessionsN, nil
+}
+
+func (s *stubStore) DeleteUser(_ context.Context, userID uuid.UUID) ([]uuid.UUID, error) {
+	s.deleteUserArgs = append(s.deleteUserArgs, userID)
+	if s.deleteUserErr != nil {
+		return nil, s.deleteUserErr
+	}
+	return s.deleteUserIDs, nil
 }
 
 func (s *stubStore) AccountsByUserID(_ context.Context, userID uuid.UUID) ([]domain.Account, error) {
