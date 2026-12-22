@@ -120,6 +120,7 @@ WHERE broker = $1 AND broker_user_id = $2;
 -- name: ReactivateAccountWithCredentials :one
 UPDATE accounts
 SET deleted_at = NULL,
+    user_id = COALESCE(user_id, sqlc.narg('user_id')::uuid),
     name = $2,
     role = $3,
     api_key = $4,

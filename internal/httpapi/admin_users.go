@@ -23,6 +23,7 @@ type AdminUserStore interface {
 	UpdateUserRoleAndStatus(ctx context.Context, userID uuid.UUID, role string, active *bool, maxIPs *int, brokerIPLimits map[string]int) error
 	ListUserSessions(ctx context.Context, userID uuid.UUID) ([]domain.Session, error)
 	RevokeAllUserSessions(ctx context.Context, userID uuid.UUID) (int64, error)
+	DeleteUser(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error)
 	AccountsByUserID(ctx context.Context, userID uuid.UUID) ([]domain.Account, error)
 }
 
@@ -286,4 +287,64 @@ func (h *handlers) getAdminUserAccounts(w http.ResponseWriter, r *http.Request) 
 		"user":     toUserResponse(user),
 		"accounts": resp,
 	})
+}
+
+// deleteAdminUser handles DELETE /api/v1/admin/users/{id}.
+func (h *handlers) deleteAdminUser(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	userID, err := uuid.Parse(idStr)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+
+	if currentUser, ok := domain.UserFromContext(r.Context()); ok && currentUser != nil && currentUser.ID == userID {
+		writeError(w, http.StatusBadRequest, "cannot delete your own account")
+		return
+	}
+
+	targetUser, err := h.store.GetUserByID(r.Context(), userID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		if h.logger != nil {
+			h.logger.Error("failed to inspect user for deletion", "user_id", userID, "error", err)
+		}
+		writeError(w, http.StatusInternalServerError, "failed to inspect user")
+		return
+	}
+
+	if targetUser.Role == domain.RoleAdmin {
+		writeError(w, http.StatusBadRequest, "admin accounts cannot be deleted")
+		return
+	}
+
+	accountIDs, err := h.store.DeleteUser(r.Context(), userID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		if h.logger != nil {
+			h.logger.Error("failed to delete user", "user_id", userID, "error", err)
+		}
+		writeError(w, http.StatusInternalServerError, "failed to delete user")
+		return
+	}
+
+	for _, accID := range accountIDs {
+		if h.brokerEvicter != nil {
+			h.brokerEvicter.Evict(accID)
+		}
+		if h.tickerMgr != nil {
+			_ = h.tickerMgr.StopMaster(accID)
+		}
+		if h.followerRegistrar != nil {
+			h.followerRegistrar.UnregisterFollower(accID)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }

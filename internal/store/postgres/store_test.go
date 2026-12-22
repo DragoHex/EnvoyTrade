@@ -2878,5 +2878,371 @@ func TestSingleActiveMasterByBroker(t *testing.T) {
 	}
 }
 
+func TestDeleteUser_FullCleanupAndAuditPreservation(t *testing.T) {
+	s, pool := newTestStoreWithPool(t)
+	ctx := context.Background()
 
+	// Seed two users: target user to delete and an unrelated user that must stay untouched.
+	targetUserID := uuid.New()
+	if err := s.CreateUser(ctx, targetUserID, "deluser@example.com", "deluser", "Delete User", "hash1", domain.RoleUser); err != nil {
+		t.Fatalf("CreateUser target: %v", err)
+	}
+	otherUserID := uuid.New()
+	if err := s.CreateUser(ctx, otherUserID, "keepuser@example.com", "keepuser", "Keep User", "hash2", domain.RoleUser); err != nil {
+		t.Fatalf("CreateUser other: %v", err)
+	}
+
+	// Seed proxy IPs (shared inventory that must NOT be deleted).
+	now := time.Now().UTC()
+	for _, ip := range []string{"10.10.0.1", "10.10.0.2", "10.10.0.3"} {
+		if err := s.UpsertProxyIP(ctx, domain.ProxyIP{
+			IPAddress:  ip,
+			IPType:     "ipv4",
+			Host:       "proxy.local",
+			Port:       443,
+			Username:   "u",
+			Password:   "p",
+			ValidFrom:  now.Add(-time.Hour),
+			ValidUntil: now.Add(24 * time.Hour),
+			Plan:       "QUARTERLY",
+		}); err != nil {
+			t.Fatalf("UpsertProxyIP %s: %v", ip, err)
+		}
+	}
+
+	// Seed sessions for both users.
+	if err := s.CreateSession(ctx, "tok-target-1", targetUserID, "1.1.1.1", "ua", now.Add(time.Hour)); err != nil {
+		t.Fatalf("CreateSession target: %v", err)
+	}
+	if err := s.CreateSession(ctx, "tok-other-1", otherUserID, "2.2.2.2", "ua", now.Add(time.Hour)); err != nil {
+		t.Fatalf("CreateSession other: %v", err)
+	}
+
+	// Create accounts for targetUser:
+	// 1) masterAcc (with master_fills + order_events + group + proxy IP)
+	// 2) followerWithOrders (with follower_orders + follow_link + positions/holdings/margins + proxy IP)
+	// 3) followerNoHistory (no order history -> should be hard-deleted)
+	targetCtx := domain.ContextWithUser(ctx, &domain.User{ID: targetUserID, Role: domain.RoleUser, Active: true})
+	masterAccID, err := s.CreateAccountWithCredentials(targetCtx, uuid.New(), "Target Master", "master", "zerodha", "TM001", "k-m", "s-m", "10.10.0.1", "encp", "enct")
+	if err != nil {
+		t.Fatalf("CreateAccount master: %v", err)
+	}
+	followerHistID, err := s.CreateAccountWithCredentials(targetCtx, uuid.New(), "Target Follower Hist", "follower", "zerodha", "TF001", "k-f1", "s-f1", "10.10.0.2", "encp", "enct")
+	if err != nil {
+		t.Fatalf("CreateAccount followerHist: %v", err)
+	}
+	followerCleanID, err := s.CreateAccountWithCredentials(targetCtx, uuid.New(), "Target Follower Clean", "follower", "zerodha", "TF002", "k-f2", "s-f2", "", "encp", "enct")
+	if err != nil {
+		t.Fatalf("CreateAccount followerClean: %v", err)
+	}
+
+	// Unrelated user's account with proxy IP.
+	otherCtx := domain.ContextWithUser(ctx, &domain.User{ID: otherUserID, Role: domain.RoleUser, Active: true})
+	otherAccID, err := s.CreateAccountWithCredentials(otherCtx, uuid.New(), "Other Master", "master", "zerodha", "OM001", "k-o", "s-o", "10.10.0.3", "encp", "enct")
+	if err != nil {
+		t.Fatalf("CreateAccount other: %v", err)
+	}
+
+	// Group and follow links for targetUser.
+	grpID := uuid.New()
+	if err := s.CreateGroup(targetCtx, grpID, "Target Group", masterAccID); err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	if err := s.CreateFollowLink(targetCtx, domain.FollowLink{
+		MasterID:       masterAccID,
+		FollowerID:     followerHistID,
+		CloneFactor:    decimal.NewFromInt(1),
+		MaxQtyPerOrder: 10,
+		Enabled:        true,
+	}); err != nil {
+		t.Fatalf("CreateFollowLink hist: %v", err)
+	}
+	if err := s.CreateFollowLink(targetCtx, domain.FollowLink{
+		MasterID:       masterAccID,
+		FollowerID:     followerCleanID,
+		CloneFactor:    decimal.NewFromInt(1),
+		MaxQtyPerOrder: 10,
+		Enabled:        true,
+	}); err != nil {
+		t.Fatalf("CreateFollowLink clean: %v", err)
+	}
+
+	// Portfolio caches for followerHistID.
+	for _, stmt := range []string{
+		`INSERT INTO account_positions (account_id, product, instrument, quantity) VALUES ($1, 'MIS', 'NSE:INFY', 10)`,
+		`INSERT INTO account_holdings (account_id, instrument, sellable_quantity) VALUES ($1, 'NSE:TCS', 5)`,
+		`INSERT INTO account_margins (account_id, net_qty) VALUES ($1, 10)`,
+	} {
+		if _, err := pool.Exec(ctx, stmt, followerHistID); err != nil {
+			t.Fatalf("seed portfolio cache: %v", err)
+		}
+	}
+
+	// Order history & audit trail for masterAccID and followerHistID.
+	fillID, err := s.InsertMasterFill(ctx, domain.MasterFill{
+		MasterID:        masterAccID,
+		BrokerOrderID:   "BO-M-1",
+		Exchange:        "NSE",
+		Tradingsymbol:   "INFY",
+		InstrumentToken: 123,
+		TransactionType: "BUY",
+		Product:         "MIS",
+		OrderType:       "MARKET",
+		FilledQuantity:  10,
+		AveragePrice:    decimal.NewFromInt(1500),
+		Status:          "COMPLETE",
+		OrderTimestamp:  now,
+		RawPayload:      []byte(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("InsertMasterFill: %v", err)
+	}
+	foID, err := s.InsertFollowerOrder(ctx, domain.FollowerOrder{
+		MasterFillID:   fillID,
+		FollowerID:     followerHistID,
+		IdempotencyTag: "tag-del-user-1",
+		IntendedQty:    10,
+		LotSize:        1,
+		SizingReason:   domain.ReasonOK,
+	})
+	if err != nil {
+		t.Fatalf("InsertFollowerOrder: %v", err)
+	}
+	if err := s.AppendOrderEvent(ctx, domain.OrderEvent{
+		FollowerOrderID: &foID,
+		MasterFillID:    &fillID,
+		AccountID:       followerHistID,
+		EventType:       "placed",
+		Payload:         []byte(`{}`),
+	}); err != nil {
+		t.Fatalf("AppendOrderEvent: %v", err)
+	}
+
+	// Act: delete target user.
+	deletedAccIDs, err := s.DeleteUser(ctx, targetUserID)
+	if err != nil {
+		t.Fatalf("DeleteUser: %v", err)
+	}
+	if len(deletedAccIDs) != 3 {
+		t.Fatalf("deletedAccIDs = %v (len %d), want 3", deletedAccIDs, len(deletedAccIDs))
+	}
+
+	// 1. User & sessions deleted.
+	if _, err := s.GetUserByID(ctx, targetUserID); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("GetUserByID after delete = %v, want ErrNotFound", err)
+	}
+	sessList, err := s.ListUserSessions(ctx, targetUserID)
+	if err != nil || len(sessList) != 0 {
+		t.Errorf("ListUserSessions after delete = (%d, %v), want (0, nil)", len(sessList), err)
+	}
+
+	// 2. Groups & follow_links deleted.
+	var groupCount, linkCount int
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM groups WHERE id = $1", grpID).Scan(&groupCount)
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM follow_links WHERE group_id = $1 OR follower_id = ANY($2)", grpID, []uuid.UUID{followerHistID, followerCleanID}).Scan(&linkCount)
+	if groupCount != 0 || linkCount != 0 {
+		t.Errorf("groupCount=%d, linkCount=%d, want 0, 0", groupCount, linkCount)
+	}
+
+	// 3. Portfolio caches deleted.
+	var posCount, holdCount, margCount int
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM account_positions WHERE account_id = $1", followerHistID).Scan(&posCount)
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM account_holdings WHERE account_id = $1", followerHistID).Scan(&holdCount)
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM account_margins WHERE account_id = $1", followerHistID).Scan(&margCount)
+	if posCount != 0 || holdCount != 0 || margCount != 0 {
+		t.Errorf("portfolio caches remain: pos=%d hold=%d marg=%d", posCount, holdCount, margCount)
+	}
+
+	// 4. History-free account hard-deleted.
+	var cleanCount int
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM accounts WHERE id = $1", followerCleanID).Scan(&cleanCount)
+	if cleanCount != 0 {
+		t.Errorf("history-free account count = %d, want 0 (hard-deleted)", cleanCount)
+	}
+
+	// 5. History-bearing accounts soft-deleted, detached (user_id IS NULL), IP released, credentials scrubbed.
+	for _, accID := range []uuid.UUID{masterAccID, followerHistID} {
+		var (
+			uidNull    *uuid.UUID
+			deletedAt  *time.Time
+			ipAddr     string
+			active     bool
+			apiKey     string
+			apiSecret  string
+			encPass    string
+			encTOTP    string
+			accessTok  string
+			authStatus string
+		)
+		err := pool.QueryRow(ctx, `
+			SELECT user_id, deleted_at, ip_address, active, api_key, api_secret, encrypted_password, encrypted_totp_secret, access_token, auth_status
+			FROM accounts WHERE id = $1`, accID).
+			Scan(&uidNull, &deletedAt, &ipAddr, &active, &apiKey, &apiSecret, &encPass, &encTOTP, &accessTok, &authStatus)
+		if err != nil {
+			t.Fatalf("query soft-deleted account %s: %v", accID, err)
+		}
+		if uidNull != nil {
+			t.Errorf("account %s user_id = %v, want nil", accID, *uidNull)
+		}
+		if deletedAt == nil {
+			t.Errorf("account %s deleted_at is nil, want non-nil", accID)
+		}
+		if ipAddr != "" || active || apiKey != "" || apiSecret != "" || encPass != "" || encTOTP != "" || accessTok != "" || authStatus != "unauthenticated" {
+			t.Errorf("account %s credentials/state not scrubbed: ip=%q active=%v key=%q auth=%q", accID, ipAddr, active, apiKey, authStatus)
+		}
+	}
+
+	// 6. Proxy IPs preserved and released back to pool.
+	var proxyCount int
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM proxy_ips WHERE ip_address IN ('10.10.0.1', '10.10.0.2', '10.10.0.3')").Scan(&proxyCount)
+	if proxyCount != 3 {
+		t.Errorf("proxyCount = %d, want 3 (preserved)", proxyCount)
+	}
+
+	// 7. Order history & audit trail preserved.
+	var mfCount, foCount, oeCount int
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM master_fills WHERE id = $1", fillID).Scan(&mfCount)
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM follower_orders WHERE id = $1", foID).Scan(&foCount)
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM order_events WHERE follower_order_id = $1", foID).Scan(&oeCount)
+	if mfCount != 1 || foCount != 1 || oeCount != 1 {
+		t.Errorf("audit trail lost: mf=%d fo=%d oe=%d", mfCount, foCount, oeCount)
+	}
+
+	// 8. Unrelated user & account untouched.
+	if _, err := s.GetUserByID(ctx, otherUserID); err != nil {
+		t.Errorf("other user affected: %v", err)
+	}
+	otherAccs, err := s.AccountsByUserID(ctx, otherUserID)
+	if err != nil || len(otherAccs) != 1 || otherAccs[0].ID != otherAccID || otherAccs[0].IPAddress != "10.10.0.3" {
+		t.Errorf("other user's accounts affected: %+v, err=%v", otherAccs, err)
+	}
+}
+
+func TestCreateAccountWithCredentials_ReactivatesDetachedAccount(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	u1 := uuid.New()
+	u2 := uuid.New()
+	if err := s.CreateUser(ctx, u1, "u1@example.com", "u1", "U1", "h1", domain.RoleUser); err != nil {
+		t.Fatalf("CreateUser u1: %v", err)
+	}
+	if err := s.CreateUser(ctx, u2, "u2@example.com", "u2", "U2", "h2", domain.RoleUser); err != nil {
+		t.Fatalf("CreateUser u2: %v", err)
+	}
+
+	ctx1 := domain.ContextWithUser(ctx, &domain.User{ID: u1, Role: domain.RoleUser, Active: true})
+	accID, err := s.CreateAccountWithCredentials(ctx1, uuid.New(), "M1", "master", "zerodha", "SHARED01", "k1", "s1", "", "p1", "t1")
+	if err != nil {
+		t.Fatalf("CreateAccount u1: %v", err)
+	}
+	// Seed a master_fill so DeleteUser soft-deletes & detaches accID (user_id = NULL).
+	if _, err := s.InsertMasterFill(ctx, domain.MasterFill{
+		MasterID:        accID,
+		BrokerOrderID:   "BO-SHARED-1",
+		Exchange:        "NSE",
+		Tradingsymbol:   "RELIANCE",
+		InstrumentToken: 456,
+		TransactionType: "BUY",
+		Product:         "MIS",
+		OrderType:       "MARKET",
+		FilledQuantity:  1,
+		AveragePrice:    decimal.NewFromInt(2500),
+		Status:          "COMPLETE",
+		OrderTimestamp:  time.Now().UTC(),
+		RawPayload:      []byte(`{}`),
+	}); err != nil {
+		t.Fatalf("InsertMasterFill: %v", err)
+	}
+
+	if _, err := s.DeleteUser(ctx, u1); err != nil {
+		t.Fatalf("DeleteUser u1: %v", err)
+	}
+
+	// New user u2 adds the same (zerodha, SHARED01) -> must reactivate and claim user_id = u2.
+	ctx2 := domain.ContextWithUser(ctx, &domain.User{ID: u2, Role: domain.RoleUser, Active: true})
+	restoredID, err := s.CreateAccountWithCredentials(ctx2, uuid.New(), "M1 Reborn", "master", "zerodha", "SHARED01", "k2", "s2", "", "p2", "t2")
+	if err != nil {
+		t.Fatalf("CreateAccount u2 reactivate: %v", err)
+	}
+	if restoredID != accID {
+		t.Errorf("restoredID = %v, want %v", restoredID, accID)
+	}
+
+	u2Accs, err := s.AccountsByUserID(ctx, u2)
+	if err != nil || len(u2Accs) != 1 || u2Accs[0].ID != accID {
+		t.Fatalf("u2 AccountsByUserID = (%+v, %v), want 1 account %v", u2Accs, err, accID)
+	}
+}
+
+func TestDeleteUser_NotFound(t *testing.T) {
+	s := newTestStore(t)
+	_, err := s.DeleteUser(context.Background(), uuid.New())
+	if !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("DeleteUser unknown = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDeleteUser_NoAccountsOrGroups(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	u := uuid.New()
+	if err := s.CreateUser(ctx, u, "empty@example.com", "emptyu", "Empty", "h", domain.RoleUser); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	accIDs, err := s.DeleteUser(ctx, u)
+	if err != nil {
+		t.Fatalf("DeleteUser empty user: %v", err)
+	}
+	if len(accIDs) != 0 {
+		t.Errorf("accIDs = %v, want empty", accIDs)
+	}
+	if _, err := s.GetUserByID(ctx, u); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("GetUserByID after delete = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDeleteUser_AlreadySoftDeletedAccount(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	u := uuid.New()
+	if err := s.CreateUser(ctx, u, "softdel@example.com", "softdel", "SoftDel", "h", domain.RoleUser); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	uCtx := domain.ContextWithUser(ctx, &domain.User{ID: u, Role: domain.RoleUser, Active: true})
+	accID, err := s.CreateAccountWithCredentials(uCtx, uuid.New(), "M", "master", "zerodha", "SD001", "k", "s", "", "p", "t")
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	if _, err := s.InsertMasterFill(ctx, domain.MasterFill{
+		MasterID:        accID,
+		BrokerOrderID:   "BO-SD-1",
+		Exchange:        "NSE",
+		Tradingsymbol:   "TCS",
+		InstrumentToken: 789,
+		TransactionType: "BUY",
+		Product:         "MIS",
+		OrderType:       "MARKET",
+		FilledQuantity:  1,
+		AveragePrice:    decimal.NewFromInt(3500),
+		Status:          "COMPLETE",
+		OrderTimestamp:  time.Now().UTC(),
+		RawPayload:      []byte(`{}`),
+	}); err != nil {
+		t.Fatalf("InsertMasterFill: %v", err)
+	}
+
+	// User already soft-deleted their own account prior to admin deleting the user.
+	if err := s.DeleteAccount(ctx, accID); err != nil {
+		t.Fatalf("DeleteAccount: %v", err)
+	}
+	if _, err := s.DeleteUser(ctx, u); err != nil {
+		t.Fatalf("DeleteUser with pre-soft-deleted account: %v", err)
+	}
+	if _, err := s.GetUserByID(ctx, u); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("GetUserByID after delete = %v, want ErrNotFound", err)
+	}
+}
 

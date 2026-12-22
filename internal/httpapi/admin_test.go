@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1340,5 +1342,192 @@ func TestAdmin_InstrumentSync(t *testing.T) {
 	if rec2.Code != http.StatusAccepted {
 		t.Fatalf("expected 202 Accepted, got %d: %s", rec2.Code, rec2.Body.String())
 	}
+}
+
+func TestDeleteAdminUser_SuccessAndRuntimeCleanup(t *testing.T) {
+	acc1 := uuid.New()
+	acc2 := uuid.New()
+	targetID := uuid.New()
+	store := &stubStore{
+		usersByID: map[uuid.UUID]*domain.User{
+			targetID: {ID: targetID, Email: "u@example.com", Username: "trader", Role: domain.RoleUser, Active: true},
+		},
+		deleteUserIDs: []uuid.UUID{acc1, acc2},
+	}
+	evicter := &stubBrokerEvicter{}
+	tickerMgr := &stubTickerManager{}
+	registrar := &stubFollowerRegistrar{}
+
+	handler := httpapi.NewRouter(store, &stubActionEngine{},
+		httpapi.WithBrokerEvicter(evicter),
+		httpapi.WithTickerManager(tickerMgr),
+		httpapi.WithFollowerRegistrar(registrar),
+	)
+
+	req := httptest.NewRequest("DELETE", "/api/v1/admin/users/"+targetID.String(), nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if len(store.deleteUserArgs) != 1 || store.deleteUserArgs[0] != targetID {
+		t.Fatalf("deleteUserArgs = %v, want [%v]", store.deleteUserArgs, targetID)
+	}
+	if len(evicter.evicted) != 2 || len(tickerMgr.stopped) != 2 || len(registrar.unregistered) != 2 {
+		t.Fatalf("runtime cleanup incomplete: evicted=%v stopped=%v unregistered=%v",
+			evicter.evicted, tickerMgr.stopped, registrar.unregistered)
+	}
+}
+
+func TestDeleteAdminUser_CannotDeleteAdmin(t *testing.T) {
+	adminID := uuid.New()
+	store := &stubStore{
+		usersByID: map[uuid.UUID]*domain.User{
+			adminID: {ID: adminID, Email: "a@example.com", Username: "admin2", Role: domain.RoleAdmin, Active: true},
+		},
+	}
+	handler := httpapi.NewRouter(store, &stubActionEngine{})
+
+	req := httptest.NewRequest("DELETE", "/api/v1/admin/users/"+adminID.String(), nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+	}
+	if len(store.deleteUserArgs) != 0 {
+		t.Fatalf("DeleteUser must not be called for admin target")
+	}
+}
+
+func TestDeleteAdminUser_CannotDeleteSelf(t *testing.T) {
+	selfID := uuid.New()
+	store := &stubStore{
+		usersByID: map[uuid.UUID]*domain.User{
+			selfID: {ID: selfID, Email: "self@example.com", Username: "self", Role: domain.RoleUser, Active: true},
+		},
+	}
+	handler := httpapi.NewRouter(store, &stubActionEngine{})
+
+	req := httptest.NewRequest("DELETE", "/api/v1/admin/users/"+selfID.String(), nil)
+	ctx := domain.ContextWithUser(req.Context(), &domain.User{ID: selfID, Role: domain.RoleAdmin, Active: true})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req.WithContext(ctx))
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+	}
+	if len(store.deleteUserArgs) != 0 {
+		t.Fatalf("DeleteUser must not be called for self")
+	}
+}
+
+func TestDeleteAdminUser_NotFoundAndInvalidUUID(t *testing.T) {
+	store := &stubStore{
+		usersByID: map[uuid.UUID]*domain.User{},
+	}
+	handler := httpapi.NewRouter(store, &stubActionEngine{})
+
+	// Invalid UUID -> 400
+	reqBad := httptest.NewRequest("DELETE", "/api/v1/admin/users/not-a-uuid", nil)
+	recBad := httptest.NewRecorder()
+	handler.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid uuid status = %d, want 400", recBad.Code)
+	}
+
+	// Missing user -> 404
+	reqMiss := httptest.NewRequest("DELETE", "/api/v1/admin/users/"+uuid.New().String(), nil)
+	recMiss := httptest.NewRecorder()
+	handler.ServeHTTP(recMiss, reqMiss)
+	if recMiss.Code != http.StatusNotFound {
+		t.Fatalf("missing user status = %d, want 404", recMiss.Code)
+	}
+}
+
+func TestDeleteAdminUser_NilRuntimeHooks(t *testing.T) {
+	targetID := uuid.New()
+	store := &stubStore{
+		usersByID: map[uuid.UUID]*domain.User{
+			targetID: {ID: targetID, Role: domain.RoleUser, Active: true},
+		},
+		deleteUserIDs: []uuid.UUID{uuid.New()},
+	}
+	handler := httpapi.NewRouter(store, &stubActionEngine{})
+
+	req := httptest.NewRequest("DELETE", "/api/v1/admin/users/"+targetID.String(), nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestDeleteAdminUser_InternalErrorsSanitized(t *testing.T) {
+	targetID := uuid.New()
+
+	t.Run("GetUserByID failure is logged and sanitized", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelError}))
+		store := &stubStore{
+			getUserByIDErr: errors.New("pq: connection reset by peer"),
+		}
+		handler := httpapi.NewRouter(store, &stubActionEngine{}, httpapi.WithLogger(logger))
+
+		req := httptest.NewRequest("DELETE", "/api/v1/admin/users/"+targetID.String(), nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500; body=%s", rec.Code, rec.Body.String())
+		}
+		var resp map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if resp["error"] != "failed to inspect user" {
+			t.Fatalf("error = %q, want %q", resp["error"], "failed to inspect user")
+		}
+		if strings.Contains(rec.Body.String(), "pq:") || strings.Contains(rec.Body.String(), "connection reset") {
+			t.Fatalf("response leaked internal error details: %s", rec.Body.String())
+		}
+		if !strings.Contains(logBuf.String(), "pq: connection reset by peer") {
+			t.Fatalf("expected server log to contain underlying error, got %q", logBuf.String())
+		}
+	})
+
+	t.Run("DeleteUser failure is logged and sanitized", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelError}))
+		store := &stubStore{
+			usersByID: map[uuid.UUID]*domain.User{
+				targetID: {ID: targetID, Role: domain.RoleUser, Active: true},
+			},
+			deleteUserErr: errors.New("pq: deadlock detected"),
+		}
+		handler := httpapi.NewRouter(store, &stubActionEngine{}, httpapi.WithLogger(logger))
+
+		req := httptest.NewRequest("DELETE", "/api/v1/admin/users/"+targetID.String(), nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500; body=%s", rec.Code, rec.Body.String())
+		}
+		var resp map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if resp["error"] != "failed to delete user" {
+			t.Fatalf("error = %q, want %q", resp["error"], "failed to delete user")
+		}
+		if strings.Contains(rec.Body.String(), "pq:") || strings.Contains(rec.Body.String(), "deadlock") {
+			t.Fatalf("response leaked internal error details: %s", rec.Body.String())
+		}
+		if !strings.Contains(logBuf.String(), "pq: deadlock detected") {
+			t.Fatalf("expected server log to contain underlying error, got %q", logBuf.String())
+		}
+	})
 }
 

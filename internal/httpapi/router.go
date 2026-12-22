@@ -272,6 +272,7 @@ func NewRouter(store Store, actionEngine Engine, opts ...Option) http.Handler {
 	adminMux.HandleFunc("GET /api/v1/admin/users", h.getAdminUsers)
 	adminMux.HandleFunc("POST /api/v1/admin/users", h.postAdminUser)
 	adminMux.HandleFunc("PATCH /api/v1/admin/users/{id}", h.patchAdminUser)
+	adminMux.HandleFunc("DELETE /api/v1/admin/users/{id}", h.deleteAdminUser)
 	adminMux.HandleFunc("GET /api/v1/admin/users/{id}/accounts", h.getAdminUserAccounts)
 	adminMux.HandleFunc("GET /api/v1/admin/users/{id}/sessions", h.getAdminUserSessions)
 	adminMux.HandleFunc("DELETE /api/v1/admin/users/{id}/sessions", h.deleteAdminUserSessions)

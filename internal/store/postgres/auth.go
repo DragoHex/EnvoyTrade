@@ -552,3 +552,139 @@ func (s *Store) RevokeAllUserSessions(ctx context.Context, userID uuid.UUID) (in
 	}
 	return tag.RowsAffected(), nil
 }
+
+// DeleteUser atomically deletes a platform user and all owned sessions, groups,
+// follow links, and portfolio caches. Accounts with no order/audit history are
+// hard-deleted; accounts referenced by master_fills, follower_orders, or
+// order_events are soft-deleted, scrubbed of credentials/IP, and detached
+// (user_id = NULL) so historical audit records remain intact.
+// Returns all affected account IDs for in-memory broker/ticker/worker cleanup.
+func (s *Store) DeleteUser(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var role string
+	if err := tx.QueryRow(ctx, `SELECT role FROM users WHERE id = $1 FOR UPDATE`, userID).Scan(&role); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, domain.ErrNotFound
+		}
+		return nil, fmt.Errorf("lock user: %w", err)
+	}
+
+	var accountIDs []uuid.UUID
+	accRows, err := tx.Query(ctx, `SELECT id FROM accounts WHERE user_id = $1`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list user accounts: %w", err)
+	}
+	for accRows.Next() {
+		var id uuid.UUID
+		if err := accRows.Scan(&id); err != nil {
+			accRows.Close()
+			return nil, fmt.Errorf("scan user account: %w", err)
+		}
+		accountIDs = append(accountIDs, id)
+	}
+	if err := accRows.Err(); err != nil {
+		accRows.Close()
+		return nil, fmt.Errorf("iterate user accounts: %w", err)
+	}
+	accRows.Close()
+
+	var groupIDs []uuid.UUID
+	grpRows, err := tx.Query(ctx, `SELECT id FROM groups WHERE user_id = $1 OR master_id = ANY($2::uuid[])`, userID, accountIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list user groups: %w", err)
+	}
+	for grpRows.Next() {
+		var id uuid.UUID
+		if err := grpRows.Scan(&id); err != nil {
+			grpRows.Close()
+			return nil, fmt.Errorf("scan user group: %w", err)
+		}
+		groupIDs = append(groupIDs, id)
+	}
+	if err := grpRows.Err(); err != nil {
+		grpRows.Close()
+		return nil, fmt.Errorf("iterate user groups: %w", err)
+	}
+	grpRows.Close()
+
+	if len(accountIDs) > 0 || len(groupIDs) > 0 {
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM follow_links WHERE follower_id = ANY($1::uuid[]) OR group_id = ANY($2::uuid[])`,
+			accountIDs, groupIDs,
+		); err != nil {
+			return nil, fmt.Errorf("delete follow_links: %w", err)
+		}
+	}
+
+	if len(groupIDs) > 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM groups WHERE id = ANY($1::uuid[])`, groupIDs); err != nil {
+			return nil, fmt.Errorf("delete groups: %w", err)
+		}
+	}
+
+	if len(accountIDs) > 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM account_positions WHERE account_id = ANY($1::uuid[])`, accountIDs); err != nil {
+			return nil, fmt.Errorf("delete account_positions: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM account_holdings WHERE account_id = ANY($1::uuid[])`, accountIDs); err != nil {
+			return nil, fmt.Errorf("delete account_holdings: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM account_margins WHERE account_id = ANY($1::uuid[])`, accountIDs); err != nil {
+			return nil, fmt.Errorf("delete account_margins: %w", err)
+		}
+
+		// Soft-delete, scrub credentials/IP, and detach accounts that have order/audit history
+		// so deleting the user row does not trigger a FK violation from ON DELETE CASCADE.
+		if _, err := tx.Exec(ctx, `
+			UPDATE accounts
+			SET user_id = NULL,
+			    deleted_at = COALESCE(deleted_at, now()),
+			    ip_address = '',
+			    active = false,
+			    api_key = '',
+			    api_secret = '',
+			    encrypted_password = '',
+			    encrypted_totp_secret = '',
+			    access_token = '',
+			    token_expires_at = NULL,
+			    auth_status = 'unauthenticated',
+			    auth_error = '',
+			    updated_at = now()
+			WHERE id = ANY($1::uuid[])
+			  AND (
+			    EXISTS (SELECT 1 FROM master_fills mf WHERE mf.master_id = accounts.id)
+			    OR EXISTS (SELECT 1 FROM follower_orders fo WHERE fo.follower_id = accounts.id)
+			    OR EXISTS (SELECT 1 FROM order_events oe WHERE oe.account_id = accounts.id)
+			  )
+		`, accountIDs); err != nil {
+			return nil, fmt.Errorf("soft-delete history-bearing accounts: %w", err)
+		}
+
+		// Hard-delete remaining accounts owned by the user that have no order/audit history.
+		if _, err := tx.Exec(ctx, `DELETE FROM accounts WHERE id = ANY($1::uuid[]) AND user_id = $2`, accountIDs, userID); err != nil {
+			return nil, fmt.Errorf("hard-delete clean accounts: %w", err)
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1`, userID); err != nil {
+		return nil, fmt.Errorf("delete sessions: %w", err)
+	}
+
+	tag, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("delete user: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, domain.ErrNotFound
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit tx: %w", err)
+	}
+	return accountIDs, nil
+}

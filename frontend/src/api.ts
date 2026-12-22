@@ -898,6 +898,12 @@ export function deleteAdminUserSessions(
   }).then((r) => json(r))
 }
 
+export function deleteAdminUser(id: string): Promise<{ status: string }> {
+  return apiFetch(`${BASE}/admin/users/${id}`, {
+    method: 'DELETE',
+  }).then((r) => json(r))
+}
+
 export function getKillSwitchStatus(): Promise<KillSwitchStatus> {
   return apiFetch(`${BASE}/killswitch`).then((r) => json(r))
 }
