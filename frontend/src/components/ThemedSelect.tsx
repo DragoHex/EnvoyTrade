@@ -27,6 +27,7 @@ export interface ThemedSelectProps<T extends string = string> {
   class?: string
   style?: JSX.CSSProperties | Record<string, string | number>
   prefix?: JSX.Element
+  compact?: boolean
 }
 
 function getBadgeStyle(variant?: 'emerald' | 'slate' | 'amber' | 'blue'): JSX.CSSProperties {
@@ -184,12 +185,13 @@ export function ThemedSelect<T extends string = string>(props: ThemedSelectProps
           display: 'flex',
           'align-items': 'center',
           'justify-content': 'space-between',
-          padding: '0.5rem 0.75rem',
+          padding: props.compact ? '0.35rem 0.65rem' : '0.5rem 0.75rem',
           'border-radius': '6px',
           border: isOpen() ? '1px solid var(--color-accent, #04b488)' : '1px solid var(--color-border, #2a2c34)',
           background: 'var(--color-bg, #0f1117)',
           color: 'var(--color-text, #f0f0f2)',
-          'font-size': '0.9rem',
+          'font-size': props.compact ? '0.82rem' : '0.9rem',
+          ...(props.compact ? { 'line-height': 1.25 } : {}),
           cursor: props.disabled ? 'not-allowed' : 'pointer',
           opacity: props.disabled ? 0.6 : 1,
           'user-select': 'none',

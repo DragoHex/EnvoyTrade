@@ -197,4 +197,23 @@ describe('ThemedSelect Component', () => {
     expect(clickPrevented).toBe(true)
     expect(document.activeElement).toBe(trigger)
   })
+
+  it('applies compact trigger styling only when compact prop is true', () => {
+    const { unmount } = render(() => (
+      <ThemedSelect aria-label="Default Select" value="opt1" options={options} onChange={vi.fn()} />
+    ))
+    const defaultTrigger = screen.getByRole('button', { name: /Option One/ })
+    expect(defaultTrigger.style.padding).toBe('0.5rem 0.75rem')
+    expect(defaultTrigger.style.fontSize).toBe('0.9rem')
+    expect(defaultTrigger.style.lineHeight).toBe('')
+    unmount()
+
+    render(() => (
+      <ThemedSelect aria-label="Compact Select" compact value="opt1" options={options} onChange={vi.fn()} />
+    ))
+    const compactTrigger = screen.getByRole('button', { name: /Option One/ })
+    expect(compactTrigger.style.padding).toBe('0.35rem 0.65rem')
+    expect(compactTrigger.style.fontSize).toBe('0.82rem')
+    expect(compactTrigger.style.lineHeight).toBe('1.25')
+  })
 })
